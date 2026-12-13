@@ -31,7 +31,6 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from .pan115_transfer import Pan115TransferClient
 from .pan123 import Pan123OpenAPIClient
-from . import sha1_cloud
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +41,8 @@ OFFLINE_SUBMIT_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000]
 # 等待超时但 123 说"任务还在下载"时，按剩余进度顺延等待的最大次数
 #（每个文件终身计一次总数，重提后不重置，防止慢任务把队列无限拖住）
 OFFLINE_WAIT_EXTEND_MAX = 2
+# 逐文件流水凑满并发后被"堵住"时，隔多久检查一次有没有文件落地腾出位置
+PIPELINE_CAPACITY_POLL_MS = 1_000
 
 PAN123_OFFLINE_SUBMIT_NAME_MAX = int(__import__("os").environ.get("PAN123_OFFLINE_SUBMIT_NAME_MAX", "180"))
 PAN123_OFFLINE_DISPLAY_PATH_MAX = int(__import__("os").environ.get("PAN123_OFFLINE_DISPLAY_PATH_MAX", "240"))
@@ -446,11 +447,23 @@ class OfflineDownloadManager:
         self.items: List[OfflineItem] = []
         self.pending: List[OfflineItem] = []
         self._warned_suspicious_artifacts: Set[str] = set()
+        # 逐文件流水：管线还在往里塞文件（True）时，等待循环不能提前收工
+        self.feed_active = False
+        self.supervisor_error: Optional[BaseException] = None
+        self.supervisor_done = False
+        # 新文件入队时叫醒等待循环（避免"暂无在飞文件"时空转）
+        self._wakeup = asyncio.Event()
+        # 有文件到终态时叫醒被"堵住"的流水线（腾出一个位置）
+        self._capacity_event = asyncio.Event()
+        # fill() 可能被多个 worker 和等待循环同时调用：取排队项/抢名额要串行
+        self._fill_lock = asyncio.Lock()
+        self._submitting = 0
 
     def queue(self, item: OfflineItem) -> None:
         """排入待提交队列（不立即提交）。"""
         self.items.append(item)
         self.pending.append(item)
+        self._wakeup.set()
 
     def inflight_items(self) -> List[OfflineItem]:
         return [item for item in self.items if item.submitted and not item.done and not item.failed]
@@ -466,12 +479,22 @@ class OfflineDownloadManager:
         不到、名额永不释放，两个任务并发互抢名额会把彼此全部冻死。
         每轮轮询都会重试 fill，名额释放或调大"并发"后自然继续补交。
         """
-        while self.pending and len(self.inflight_items()) < self.max_inflight:
-            if not await self.pipeline.service.try_acquire_offline_slot():
-                break
-            item = self.pending.pop(0)
-            item.slot_held = True
-            await self.submit(item)
+        while True:
+            async with self._fill_lock:
+                if not self.pending:
+                    return
+                # 已提交 + 正在提交 + 断点占位都算在飞，别超并发
+                if len(self.inflight_items()) + self._submitting >= self.max_inflight:
+                    return
+                if not await self.pipeline.service.try_acquire_offline_slot():
+                    return
+                item = self.pending.pop(0)
+                item.slot_held = True
+                self._submitting += 1
+            try:
+                await self.submit(item)
+            finally:
+                self._submitting -= 1
 
     async def _release_slot(self, item: OfflineItem) -> None:
         """归还全局离线名额（文件到终态或任务退出时；重复调用安全）。"""
@@ -504,6 +527,7 @@ class OfflineDownloadManager:
             file["error"] = reason
             file["finishedAt"] = _utc_now_iso()
             item.failed = True
+            self._capacity_event.set()
             await self._release_slot(item)
             _add_task_log(task, "error", f"离线提交失败：{display}（{reason}）")
             return
@@ -524,7 +548,7 @@ class OfflineDownloadManager:
             file["offlineProgress"] = 0
             file["method"] = "offline"
             # 先把"准备提交"落库：进程中途挂掉重启后不会重复建离线任务
-            if not await service._save_transfer_task(task):
+            if not await self.pipeline._save_progress():
                 raise TaskCancelled()
 
             # 全局「同时在 123 排队」名额已由 fill() 抢到后挂在 item.slot_held 上
@@ -540,7 +564,7 @@ class OfflineDownloadManager:
                 _add_task_log(task, "info", f"已提交 123 离线下载（用临时短名）：{display} #{offline_task_id}")
             else:
                 _add_task_log(task, "info", f"已提交 123 离线下载：{display} #{offline_task_id}")
-            if not await service._save_transfer_task(task):
+            if not await self.pipeline._save_progress():
                 raise TaskCancelled()
             item.submitted = True
             # 等待计时从"真正提交"起算：排队等了几小时才轮到的文件，
@@ -556,6 +580,7 @@ class OfflineDownloadManager:
             file["error"] = str(error)
             file["finishedAt"] = _utc_now_iso()
             item.failed = True
+            self._capacity_event.set()
             await self._release_slot(item)
             _add_task_log(task, "error", f"离线提交失败：{display}（{error}）")
 
@@ -595,7 +620,7 @@ class OfflineDownloadManager:
     # 阶段 5：统一等待
     # ------------------------------------------------------------------
     async def wait_all(self) -> None:
-        if not self.items:
+        if not self.items and not self.feed_active:
             return
         service = self.pipeline.service
         task = self.pipeline.task
@@ -610,7 +635,15 @@ class OfflineDownloadManager:
         while True:
             unresolved = self.unresolved_count()
             if unresolved == 0:
-                break
+                if not self.feed_active:
+                    break
+                # 还有文件在陆续送来：先等新文件入队，别把等待循环提前收掉
+                self._wakeup.clear()
+                try:
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=min(poll_ms, 1000) / 1000)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             inflight = self.inflight_items()
             progressed = False
             for item in inflight:
@@ -632,9 +665,6 @@ class OfflineDownloadManager:
                             break
                 except Exception as error:
                     _add_unique_task_log(task, "warn", f"123 目标目录暂时查不动，本轮跳过（{error}）")
-                # 候选名 + 大小都对上才算"内容已验证"，允许回写共享库；
-                # 下面按大小兜底认领的结果只进本地学习表，不扩散给其他用户
-                matched_by_name = created is not None
                 if not created:
                     suspicious = await self._find_suspicious_artifact(item)
                     if suspicious:
@@ -647,7 +677,7 @@ class OfflineDownloadManager:
                 if created:
                     # 单文件收尾（改名/学习表/删源）失败只重试认领这一个，不拖死整批等待
                     try:
-                        await self._mark_done(item, created, share_to_cloud=matched_by_name)
+                        await self._mark_done(item, created)
                     except TaskCancelled:
                         raise
                     except Exception as error:
@@ -777,16 +807,17 @@ class OfflineDownloadManager:
             raise RuntimeError("没有可用的 115 直链")
         return stale
 
-    async def _mark_done(self, item: OfflineItem, created: Dict[str, Any], share_to_cloud: bool = False) -> None:
+    async def _mark_done(self, item: OfflineItem, created: Dict[str, Any]) -> None:
         service = self.pipeline.service
         task = self.pipeline.task
         file = item.file
         self.pipeline.dir_cache.invalidate_dir(item.target_dir_id)
         created = await self._rename_if_needed(item, created)
-        await service._remember_transfer_hash(file, created, share_to_cloud=share_to_cloud)
+        await service._remember_transfer_hash(file, created)
         file["status"] = "success"
         file["method"] = file.get("method") or "offline"
         file["pan123FileId"] = created.get("fileId")
+        self.pipeline._remember_created_file(file.get("pan123FileId"))
         file["offlineStatus"] = "success"
         file["offlineStatusText"] = "成功"
         file["offlineProgress"] = 100
@@ -801,6 +832,7 @@ class OfflineDownloadManager:
         if deletion_task:
             task.setdefault("_pendingPan115Deletions", []).append(deletion_task)
         item.done = True
+        self._capacity_event.set()
         await self._release_slot(item)
 
     async def _mark_failed(self, item: OfflineItem, reason: str) -> None:
@@ -813,6 +845,7 @@ class OfflineDownloadManager:
         file["finishedAt"] = _utc_now_iso()
         _add_task_log(self.pipeline.task, "error", f"下载失败：{_display_path(file)}（{reason}）")
         item.failed = True
+        self._capacity_event.set()
         await self._release_slot(item)
 
     async def _rename_if_needed(self, item: OfflineItem, found: Dict[str, Any]) -> Dict[str, Any]:
@@ -878,6 +911,13 @@ class TransferPipeline:
         # 同时在 123 排队的离线任务上限 = 后台"并发"配置（1-5）
         self.offline = OfflineDownloadManager(self, service._max_offline_slots(transfer_config))
         self.started_ms = time.monotonic() * 1000
+        self._last_save_ms = 0.0
+        self._feed_done = False
+        # 每个目标目录"开工前"的已有文件快照：边发现边搬时不能用实时列表判重，
+        # 否则会把本次刚离线创建/落地的文件当成"已经存在"而误跳过。
+        self._dir_baseline: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # 本次任务自己刚落进 123 的文件 ID：判重时不能把它们当成"早就存在"
+        self._created_file_ids: Set[int] = set()
 
     # ------------------------------------------------------------------
     async def run(self) -> None:
@@ -899,31 +939,224 @@ class TransferPipeline:
             task["finishedAt"] = _utc_now_iso()
             return
 
-        files = await self.phase_inspect()
-        if not files or _is_final_pipeline_status(task):
-            return
-        todo = await self.phase_plan(files)
-        offline_files = await self.phase_reuse(todo)
         try:
-            await self.phase_submit(offline_files)
-            await self.offline.wait_all()
+            await self.phase_stream()
         finally:
             # 任务结束（含取消/异常）归还所有全局离线名额，防止泄漏卡死后续任务
             await self.offline.release_all_slots()
+        if not task.get("files"):
+            return
         await self.phase_finalize()
 
     # ------------------------------------------------------------------
-    # 阶段 1：解析
+    # 阶段 1：边遍历边搬（发现一个文件就入队，秒传→离线立刻开跑）
     # ------------------------------------------------------------------
-    async def phase_inspect(self) -> List[Dict[str, Any]]:
+    async def phase_stream(self) -> None:
+        """流式发现 + 逐文件搬运。
+
+        分享/本地盘的目录遍历不再"等整棵树列完再开始"：每发现一个文件就丢进
+        有界队列，N 个 worker 边取边搬（N = 后台「并发」1-5）。队列满或离线流程
+        凑满 N 个时遍历自动停下等位置，超大数据量也不会一次性把文件全读进内存。
+        秒传命中就地完成；没命中立刻取直链提交 123 离线。
+        """
         task = self.task
-        transfer_config = self.config
+        service = self.service
+        max_inflight = self.offline.max_inflight
+        accounts = service._filter_live_accounts(_transfer_cookie_pool(self.config))
+        # 本地盘文件只存在于助手账号里，取直链不换号；分享任务轮询账号池
+        fixed_account: Optional[Dict[str, str]] = None
+        if _is_local_115_task(task):
+            fixed_account = service._local_source_account_or_none()
+
+        _add_task_log(
+            task, "info",
+            f"开始逐文件搬运：边列目录边搬，秒传命中即完成，未命中立刻提交离线，最多同时 {max_inflight} 个",
+        )
+
+        # 有界队列：遍历快于搬运时在这里被堵住（最多预取 2 倍并发）
+        queue: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue(maxsize=max(2, max_inflight * 2))
+        files_by_key: Dict[str, Dict[str, Any]] = {}
+        queue_lock = asyncio.Lock()
+        counters = {"reused": 0, "resumed": 0, "offline": 0, "skipped": 0}
+        account_index = 0
+        pending_old: List[Dict[str, Any]] = []
+
+        for file in task.get("files") or []:
+            files_by_key.setdefault(_file_key(file), file)
+            if not _is_done_file(file):
+                pending_old.append(file)
+
+        async def accept(file: Dict[str, Any]) -> None:
+            """遍历回调：去重后入队。队列满时这里 await，遍历随之后退（背压）。"""
+            if self.offline.supervisor_error is not None:
+                raise self.offline.supervisor_error
+            if self.task["id"] in getattr(service, "_deleted_task_ids", set()):
+                raise TaskCancelled()
+            key = _file_key(file)
+            async with queue_lock:
+                existing = files_by_key.get(key)
+                if existing is not None:
+                    # 断点续跑时旧记录优先，只补齐之前缺的 sha1
+                    if file.get("sha1") and not existing.get("sha1"):
+                        existing["sha1"] = file["sha1"]
+                    return
+                files_by_key[key] = file
+                task["files"].append(file)
+                task["totalFiles"] = len(task["files"])
+            await queue.put(file)
+
+        async def wait_for_capacity() -> None:
+            # 前面的文件还占着离线流程（排队/在飞）没落地：先堵住，不再吃下一个。
+            # 落地/失败会 set 事件立刻叫醒；万一错过信号最多等一个轮询间隔。
+            while self.offline.unresolved_count() >= max_inflight:
+                if self.offline.supervisor_error is not None:
+                    raise self.offline.supervisor_error
+                if self.offline.supervisor_done:
+                    return
+                self.offline._capacity_event.clear()
+                try:
+                    await asyncio.wait_for(
+                        self.offline._capacity_event.wait(),
+                        timeout=PIPELINE_CAPACITY_POLL_MS / 1000,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+
+        async def worker() -> None:
+            nonlocal account_index
+            while True:
+                file = await queue.get()
+                if file is None:
+                    # 遍历结束后投递的收工标记
+                    return
+                try:
+                    await wait_for_capacity()
+                    if _is_done_file(file):
+                        continue
+                    if not await self._prepare_file(file):
+                        counters["skipped"] += 1
+                        if not await self._save_progress():
+                            raise TaskCancelled()
+                        continue
+                    result = await self._reuse_one(file)
+                    if result == "offline":
+                        if fixed_account is not None:
+                            account = fixed_account
+                        elif accounts:
+                            account = accounts[account_index % len(accounts)]
+                            account_index += 1
+                        else:
+                            account = service._fallback_account()
+                        self.offline.queue(OfflineItem(
+                            file, str(file.get("targetDirId") or ""), self.target_root_id, None, account,
+                        ))
+                        # 立刻提交，不再攒到最后统一 submit；节奏由全局名额/节拍兜住
+                        await self.offline.fill()
+                    counters[result] = counters.get(result, 0) + 1
+                    if not await self._save_progress():
+                        raise TaskCancelled()
+                finally:
+                    queue.task_done()
+
+        async def supervise() -> None:
+            try:
+                await self.offline.wait_all()
+            except asyncio.CancelledError:
+                # 主循环主动取消（别处先出错）：不覆盖真正的错误
+                raise
+            except BaseException as error:
+                self.offline.supervisor_error = error
+                pending = feed_holder.get("task")
+                if pending is not None:
+                    pending.cancel()
+                raise
+            finally:
+                self.offline.supervisor_done = True
+
+        async def discover_and_close() -> None:
+            try:
+                for file in pending_old:
+                    await queue.put(file)
+                await self._discover(accept)
+            finally:
+                self._feed_done = True
+                # 遍历结束（正常或被取消）后给每个 worker 投一个收工标记；
+                # 队列满时等 worker 腾位置，取消时这里会立刻抛出 CancelledError
+                for _ in range(max_inflight):
+                    while True:
+                        try:
+                            queue.put_nowait(None)
+                            break
+                        except asyncio.QueueFull:
+                            await asyncio.sleep(0.05)
+
+        self._feed_done = False
+        self.offline.feed_active = True
+        self.offline.supervisor_done = False
+        self.offline.supervisor_error = None
+        feed_holder: Dict[str, "asyncio.Task[Any]"] = {}
+        feed = asyncio.create_task(discover_and_close())
+        feed_holder["task"] = feed
+        supervisor = asyncio.create_task(supervise())
+        workers = [asyncio.create_task(worker()) for _ in range(max_inflight)]
+        first_error: Optional[BaseException] = None
+        try:
+            pending_tasks: Set["asyncio.Task[Any]"] = {feed, *workers}
+            while pending_tasks:
+                # 每 1 秒回看一眼：等待循环（supervisor）出错时也要能立刻收掉
+                # 已卡在队列/背压上的 worker，避免"没人再投收工标记"的死等
+                done, pending_tasks = await asyncio.wait(
+                    pending_tasks,
+                    timeout=1.0,
+                    return_when=asyncio.FIRST_EXCEPTION if first_error is None else asyncio.ALL_COMPLETED,
+                )
+                for finished in done:
+                    if finished.cancelled():
+                        continue
+                    error = finished.exception()
+                    if error is not None and first_error is None:
+                        first_error = error
+                        for rest in pending_tasks:
+                            rest.cancel()
+                if first_error is None and self.offline.supervisor_error is not None:
+                    first_error = self.offline.supervisor_error
+                    for rest in pending_tasks:
+                        rest.cancel()
+        finally:
+            self.offline.feed_active = False
+            self._feed_done = True
+            # 叫醒等待循环：文件流结束后它不必再按 1 秒轮询确认
+            self.offline._wakeup.set()
+
+        if first_error is not None:
+            for worker_task in workers:
+                worker_task.cancel()
+            supervisor.cancel()
+            await asyncio.gather(feed, *workers, supervisor, return_exceptions=True)
+            raise self.offline.supervisor_error or first_error
+
+        # 等剩下在飞的离线文件全部落地（完成/失败）再收尾
+        await supervisor
+
+        if counters["reused"] or counters["resumed"] or counters["offline"] or counters["skipped"]:
+            _add_task_log(
+                task, "info",
+                f"逐文件处理完成：秒传成功 {counters['reused']} 个，断点恢复 {counters['resumed']} 个，"
+                f"已存在跳过 {counters['skipped']} 个，转入离线 {counters['offline']} 个",
+            )
+
+    async def _discover(self, on_file: Any) -> None:
+        """遍历 115 分享 / 本地盘目录；每个文件通过 on_file 回调立刻进入搬运队列。"""
+        task = self.task
+        service = self.service
         is_local_task = _is_local_115_task(task)
 
         if is_local_task:
             local_path = _local_115_path_from_task(task)
-            source_account = self.service._local_source_pan115_account()
-            inspected = await self.service._inspect_pan115_local_path(task, local_path, source_account, transfer_config)
+            source_account = service._local_source_pan115_account()
+            inspected = await service._inspect_pan115_local_path(
+                task, local_path, source_account, self.config, on_file=on_file,
+            )
             inspection = inspected["inspection"]
             task["title"] = inspection.get("title") or task.get("title")
             task["receiveCode"] = ""
@@ -931,6 +1164,7 @@ class TransferPipeline:
             task["shareCode"] = _local_115_task_code(str(inspection.get("local_path") or local_path))
             task["rootCid"] = inspection.get("root_cid")
             task["localDirMap"] = inspection.get("dir_map", {})
+            _add_task_log(task, "info", "开始搬运 115 本地盘目录")
         else:
             link = {
                 "url": task["shareUrl"],
@@ -938,68 +1172,25 @@ class TransferPipeline:
                 "share_code": task["shareCode"],
                 "receive_code": task.get("receiveCode"),
             }
-            accounts = self.service._filter_live_accounts(_transfer_cookie_pool(transfer_config), task)
-            inspected = await self.service._inspect_pan115_share(task, link, accounts, transfer_config.get("pan115Cookie", ""))
+            accounts = service._filter_live_accounts(_transfer_cookie_pool(self.config), task)
+            inspected = await service._inspect_pan115_share(
+                task, link, accounts, self.config.get("pan115Cookie", ""), on_file=on_file,
+            )
             inspection = inspected["inspection"]
             task["title"] = inspection.get("title") or task.get("title")
             task["receiveCode"] = inspection.get("receive_code") or task.get("receiveCode")
 
-        task["files"] = _merge_files(task.get("files", []), inspection.get("files", []))
-        task["totalFiles"] = len(task["files"])
-        task["doneFiles"] = len([f for f in task["files"] if _is_done_file(f)])
-        total_size = sum(int(f.get("size") or 0) for f in task["files"])
-        _add_task_log(
-            task, "info",
-            f"解析完成：共 {task['totalFiles']} 个文件，合计 {_format_bytes(total_size)}",
-        )
-        if not await self.service._save_transfer_task(task):
+        total = len(task.get("files") or [])
+        total_size = sum(int(f.get("size") or 0) for f in task.get("files") or [])
+        if total:
+            _add_task_log(
+                task, "info",
+                f"目录遍历完成：共发现 {total} 个文件，合计 {_format_bytes(total_size)}（遍历过程中已边发现边搬）",
+            )
+        else:
+            _add_task_log(task, "warn", "目录遍历完成：没有发现可搬运的文件")
+        if not await self._save_progress(force=True):
             raise TaskCancelled()
-        return task["files"]
-
-    # ------------------------------------------------------------------
-    # 阶段 2：规划（每个目标目录只列一次，先挑出已存在的文件）
-    # ------------------------------------------------------------------
-    async def phase_plan(self, files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        task = self.task
-        pan123 = self.pan123
-        todo: List[Dict[str, Any]] = []
-        skipped = 0
-
-        pending = [f for f in files if not _is_done_file(f)]
-        # 先解析每个文件的目标路径，同一目录的文件归成一组
-        groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
-        for file in pending:
-            target_path = _build_pan123_path(file.get("path", []))
-            file["targetPath"] = target_path
-            groups.setdefault(tuple(target_path), []).append(file)
-
-        for target_path, group in groups.items():
-            target_dir_id = await self.dir_cache.resolve_dir(pan123, self.target_root_id, list(target_path))
-            # 该目录只列这一次，组内所有文件共用这份"已有文件"清单
-            listing = await self.dir_cache.list_dir(pan123, target_dir_id)
-            for file in group:
-                file["targetDirId"] = target_dir_id
-                existing = listing.get(str(file.get("name") or ""))
-                if existing and int(existing.get("type") or 0) != 1 and int(existing.get("size") or 0) == int(file.get("size") or 0):
-                    await self._skip_existing(file, existing)
-                    skipped += 1
-                    continue
-                if existing and int(existing.get("type") or 0) != 1:
-                    _add_unique_task_log(
-                        task, "info",
-                        f"同名文件大小不同，将重新搬运：{_display_path(file)}",
-                    )
-                todo.append(file)
-
-        if todo and skipped:
-            _add_task_log(task, "info", f"规划完成：{skipped} 个文件已存在直接跳过，待搬运 {len(todo)} 个")
-        elif skipped:
-            _add_task_log(task, "info", f"规划完成：{skipped} 个文件 123 里已经有了，全部跳过")
-        elif todo:
-            _add_task_log(task, "info", f"规划完成：待搬运 {len(todo)} 个文件")
-        if not await self.service._save_transfer_task(task):
-            raise TaskCancelled()
-        return todo
 
     async def _skip_existing(self, file: Dict[str, Any], existing: Dict[str, Any]) -> None:
         await self.service._remember_transfer_hash(file, existing)
@@ -1014,6 +1205,14 @@ class TransferPipeline:
         if deletion_task:
             self.task.setdefault("_pendingPan115Deletions", []).append(deletion_task)
 
+    def _remember_created_file(self, file_id: Any) -> None:
+        try:
+            value = int(file_id or 0)
+        except (TypeError, ValueError):
+            return
+        if value:
+            self._created_file_ids.add(value)
+
     def deletion_account(self) -> Dict[str, str]:
         """删 115 源文件只发生在本地盘任务上，固定用助手账号。"""
         if _is_local_115_task(self.task):
@@ -1022,57 +1221,56 @@ class TransferPipeline:
                 return account
         return self.service._fallback_account()
 
-    # ------------------------------------------------------------------
-    # 阶段 3：秒传 + 断点恢复
-    # ------------------------------------------------------------------
-    async def phase_reuse(self, todo: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    async def _prepare_file(self, file: Dict[str, Any]) -> bool:
+        """解析目标目录并做"同名同大小已存在"跳过判断；返回是否继续搬运。"""
         task = self.task
-        service = self.service
-        offline_files: List[Dict[str, Any]] = []
-        counters = {"reused": 0, "resumed": 0}
-        if not todo:
-            return offline_files
-
-        lock = asyncio.Lock()
-        next_idx = 0
-        concurrency = max(1, min(service._max_offline_slots(self.config), len(todo)))
-
-        async def worker() -> None:
-            nonlocal next_idx
-            while True:
-                async with lock:
-                    index = next_idx
-                    next_idx += 1
-                if index >= len(todo):
-                    return
-                result = await self._reuse_one(todo[index])
-                if result == "offline":
-                    offline_files.append(todo[index])
-                else:
-                    counters[result] = counters.get(result, 0) + 1
-                task["doneFiles"] = len([f for f in task["files"] if _is_done_file(f)])
-                if not await service._save_transfer_task(task):
-                    raise TaskCancelled()
-
-        workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
-        try:
-            await asyncio.gather(*workers)
-        except BaseException:
-            for worker_task in workers:
-                if worker_task is not asyncio.current_task():
-                    worker_task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
-
-        if counters["reused"] or counters["resumed"]:
-            _add_task_log(
+        target_path = _build_pan123_path(file.get("path", []))
+        file["targetPath"] = target_path
+        target_dir_id = await self.dir_cache.resolve_dir(self.pan123, self.target_root_id, target_path)
+        file["targetDirId"] = target_dir_id
+        baseline = self._dir_baseline.get(target_dir_id)
+        if baseline is None:
+            # 只在该目录第一次出现时列一次，作为整个任务的"已有文件"基线
+            baseline = await self.dir_cache.list_dir(self.pan123, target_dir_id)
+            self._dir_baseline[target_dir_id] = baseline
+        existing = baseline.get(str(file.get("name") or ""))
+        if existing:
+            try:
+                existing_id = int(existing.get("fileId") or 0)
+            except (TypeError, ValueError):
+                existing_id = 0
+            if existing_id and existing_id in self._created_file_ids:
+                # 同名同大小但就是本次任务自己刚落的文件：不能当成"已存在"跳过
+                existing = None
+        if existing and int(existing.get("type") or 0) != 1 and int(existing.get("size") or 0) == int(file.get("size") or 0):
+            await self._skip_existing(file, existing)
+            return False
+        if existing and int(existing.get("type") or 0) != 1:
+            _add_unique_task_log(
                 task, "info",
-                f"秒传完成：秒传成功 {counters['reused']} 个，断点恢复 {counters['resumed']} 个，"
-                f"需要离线下载 {len(offline_files)} 个",
+                f"同名文件大小不同，将重新搬运：{_display_path(file)}",
             )
-        elif offline_files:
-            _add_task_log(task, "info", f"秒传均未命中，{len(offline_files)} 个文件转入 123 离线下载")
-        return offline_files
+        return True
+
+    # ------------------------------------------------------------------
+    # 任务落库节流：文件越多间隔越长，避免大数据量下每搬一个文件就全量重写 JSON
+    # ------------------------------------------------------------------
+    def _save_interval_ms(self) -> int:
+        count = len(self.task.get("files") or [])
+        if count <= 300:
+            return 0
+        return min(10_000, max(1_000, count))
+
+    async def _save_progress(self, force: bool = False) -> bool:
+        if self.task["id"] in getattr(self.service, "_deleted_task_ids", set()):
+            # 节流期间也要及时感知"任务被删除/取消"，别让大任务白跑
+            return False
+        now_ms = time.monotonic() * 1000
+        if not force and now_ms - self._last_save_ms < self._save_interval_ms():
+            return True
+        self._last_save_ms = now_ms
+        self.task["doneFiles"] = len([f for f in self.task.get("files") or [] if _is_done_file(f)])
+        return await self.service._save_transfer_task(self.task)
 
     async def _reuse_one(self, file: Dict[str, Any]) -> str:
         """返回 'reused'（秒传/认领成功）| 'resumed'（恢复等待离线）| 'offline'（需提交离线）。"""
@@ -1086,11 +1284,12 @@ class TransferPipeline:
         if had_offline_attempt:
             recovered = await self.recover_offline_file(file, target_dir_id, self.target_root_id)
             if recovered:
-                # 断点认领只按"同大小"匹配，不算内容验证：只写本地学习表，不回写共享库
+                # 断点认领只按"同大小"匹配，不算内容验证：只写本地学习表
                 await service._remember_transfer_hash(file, recovered)
                 file["status"] = "success"
                 file["method"] = "offline"
                 file["pan123FileId"] = recovered.get("fileId")
+                self._remember_created_file(file.get("pan123FileId"))
                 file["finishedAt"] = _utc_now_iso()
                 _add_task_log(task, "info", f"发现上次已离线完成，直接认领：{display}")
                 deletion_task = await service._delete_115_source_after_success_if_needed(task, file, self.deletion_account())
@@ -1127,12 +1326,11 @@ class TransferPipeline:
                         if created_file:
                             # 回查 123 侧 etag 记入学习表，供 123→115 反向搬运秒传使用。
                             # SHA1 秒传成功说明 123 已验证内容一致；但回查是按名字+大小找的，
-                            # 只有找到的就是刚秒传出来的那个对象（fileId 一致）才回写共享库
-                            is_reused_object = str(created_file.get("fileId") or created_file.get("id") or "") == str(reused_file_id)
-                            await service._remember_transfer_hash(file, created_file, share_to_cloud=is_reused_object)
+                            await service._remember_transfer_hash(file, created_file)
                         file["status"] = "success"
                         file["method"] = "sha1_reuse"
                         file["pan123FileId"] = reused_file_id
+                        self._remember_created_file(reused_file_id)
                         file["finishedAt"] = _utc_now_iso()
                         _add_task_log(task, "info", f"SHA1 秒传成功：{display}")
                         deletion_task = await service._delete_115_source_after_success_if_needed(task, file, self.deletion_account())
@@ -1147,49 +1345,29 @@ class TransferPipeline:
                     _add_task_log(task, "warn", f"SHA1 秒传出错，转离线下载：{display}（{error}）")
                     break
 
-        # MD5 秒传（etag 可来自本地缓存或共享SHA1库）
+        # MD5 秒传（etag 只来自本地学习表；不查询、不回写任何远程库）
         rapid_etag = file.get("md5")
         if not rapid_etag and file.get("sha1"):
             cached_hash = service._store.get_transfer_hash(file["sha1"], file.get("size", 0))
             if cached_hash:
                 rapid_etag = cached_hash.get("etag")
                 file["md5"] = cached_hash.get("etag")
-        if not rapid_etag and file.get("sha1"):
-            shared_etag = await sha1_cloud.lookup_etag_by_sha1(file["sha1"], file.get("size", 0))
-            if shared_etag:
-                rapid_etag = shared_etag
-                file["md5"] = shared_etag
-                # 来源标记持久化到 file 上（随任务保存/恢复）：
-                # 重试、断点恢复后仍能识别这是未经验证的共享映射
-                file["md5Source"] = "shared_db"
-                _add_task_log(task, "info", f"从共享SHA1库命中 123 etag：{display}")
         if rapid_etag:
             for attempt in range(2):
                 try:
                     reused_file_id = await self.pan123.md5_reuse(target_dir_id, file["name"], rapid_etag, file.get("size", 0))
                     if reused_file_id:
                         self.dir_cache.invalidate_dir(target_dir_id)
-                        if file.get("md5Source") == "shared_db":
-                            # 共享库映射未经本人验证（可能被投毒）：
-                            # 不写入本地学习表，也不触发自动删除 115 源文件等不可逆动作
-                            file["status"] = "success"
-                            file["method"] = "md5_reuse_shared"
-                            file["pan123FileId"] = reused_file_id
-                            file["finishedAt"] = _utc_now_iso()
-                            _add_task_log(task, "info", f"MD5 秒传成功（共享库来源，已跳过自动删源）：{display}")
-                        else:
-                            # 本地学习表命中：不回写共享库。本地表里混有"同名同大小已存在"这类
-                            # 仅凭名称/大小推断的条目，无法区分是否经过内容验证；
-                            # 共享库只接受离线落盘、SHA1 秒传这两种验证过的来源
-                            await service._remember_known_transfer_hash(file, rapid_etag)
-                            file["status"] = "success"
-                            file["method"] = "md5_reuse"
-                            file["pan123FileId"] = reused_file_id
-                            file["finishedAt"] = _utc_now_iso()
-                            _add_task_log(task, "info", f"MD5 秒传成功：{display}")
-                            deletion_task = await service._delete_115_source_after_success_if_needed(task, file, self.deletion_account())
-                            if deletion_task:
-                                task.setdefault("_pendingPan115Deletions", []).append(deletion_task)
+                        await service._remember_known_transfer_hash(file, rapid_etag)
+                        file["status"] = "success"
+                        file["method"] = "md5_reuse"
+                        file["pan123FileId"] = reused_file_id
+                        self._remember_created_file(reused_file_id)
+                        file["finishedAt"] = _utc_now_iso()
+                        _add_task_log(task, "info", f"MD5 秒传成功：{display}")
+                        deletion_task = await service._delete_115_source_after_success_if_needed(task, file, self.deletion_account())
+                        if deletion_task:
+                            task.setdefault("_pendingPan115Deletions", []).append(deletion_task)
                         return "reused"
                     break
                 except Exception as error:
@@ -1198,50 +1376,8 @@ class TransferPipeline:
                         continue
                     _add_task_log(task, "warn", f"MD5 秒传出错，转离线下载：{display}（{error}）")
                     break
-            if file.get("md5Source") == "shared_db":
-                # 共享库给的 etag 没能秒传：丢掉这条未验证映射。
-                # 既避免重试时跳过查表反复用它，也避免标记残留到离线成功后
-                # 把一个已下载核对过的文件误判成"未验证"而跳过自动删源
-                file.pop("md5", None)
-                file.pop("md5Source", None)
 
         return "offline"
-
-    # ------------------------------------------------------------------
-    # 阶段 4：滚动提交离线（并发上限内先提交一批，完成一个补一个）
-    # ------------------------------------------------------------------
-    async def phase_submit(self, offline_files: List[Dict[str, Any]]) -> None:
-        if not offline_files:
-            return
-        accounts = self.service._filter_live_accounts(_transfer_cookie_pool(self.config))
-        # 本地盘文件只存在于助手账号里，取直链不换号；分享任务轮询账号池
-        fixed_account: Optional[Dict[str, str]] = None
-        if _is_local_115_task(self.task):
-            fixed_account = self.service._local_source_account_or_none()
-
-        for index, file in enumerate(offline_files):
-            if fixed_account:
-                account = fixed_account
-            elif accounts:
-                account = accounts[index % len(accounts)]
-            else:
-                account = self.service._fallback_account()
-            self.offline.queue(OfflineItem(
-                file, str(file.get("targetDirId") or ""), self.target_root_id, None, account,
-            ))
-
-        await self.offline.fill()
-
-        queued = len(self.offline.pending)
-        inflight = len(self.offline.inflight_items())
-        if queued:
-            _add_task_log(
-                self.task, "info",
-                f"离线下载开始：先提交 {inflight} 个（并发上限 {self.offline.max_inflight}），"
-                f"其余 {queued} 个排队，完成一个自动补交一个",
-            )
-        else:
-            _add_task_log(self.task, "info", f"离线下载开始：{inflight} 个全部提交（未超并发上限）")
 
     # ------------------------------------------------------------------
     # 阶段 6：收尾

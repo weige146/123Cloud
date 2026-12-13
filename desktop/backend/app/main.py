@@ -31,7 +31,6 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.environ.get("DATA_DIR") or ROOT_DIR / "data")
 setup_logging(DATA_DIR)
 
-from .directlink import read_directlink_status, serve_directlink_file, submit_arbitrary_urls_offline, submit_directlink_offline
 from . import library_playback, library_transfer, library_fastlink_import, movie_library, movie_library_db
 from .pan115 import CODE_RE as PAN123_CODE_RE, empty_115_recycle, extract_pan115_offline_links, helper_status, submit_115_offline_from_text
 from .pan115_cookie import (
@@ -52,9 +51,8 @@ from .pan123 import (
     parse_pan123_share_url,
 )
 from .pan115_transfer import extract_115_links
-from .panlink import browse_pan123_dir, list_pan123_links, proxy_pan123_download, submit_pan123_offline
+from .pan123_dir import browse_pan123_dir
 from .session_store import SessionStore, positive_user_ids, utc_now_iso
-from . import sha1_cloud, sha1_pool
 from .submission import (
     build_submission_display_preview,
     clear_submission_drafts,
@@ -173,8 +171,6 @@ movie_library_db.init(store.db_file)
 pan123 = Pan123Client()
 transfer_service = TransferService(store)
 logger = logging.getLogger(__name__)
-# 恢复设置页里保存的秒传池 Token 覆盖（无则用安装包内置的分发 Token）
-sha1_cloud.set_pool_token_override(str(store.read_value("sha1PoolTokenOverride") or "") or None)
 pan115_recycle_cleanup_task: Optional[asyncio.Task[None]] = None
 telegram_callback_polling_task: Optional[asyncio.Task[None]] = None
 library_enrich_task: Optional[asyncio.Task[None]] = None
@@ -1253,14 +1249,6 @@ class TextActionRequest(BaseModel):
     targetUserId: Optional[int] = None
 
 
-class Pan115DirectLinkOfflineRequest(BaseModel):
-    keys: List[str] = Field(default_factory=list)
-
-
-class Pan115UrlOfflineRequest(BaseModel):
-    urls: List[str] = Field(default_factory=list)
-
-
 class TransferConfigRequest(BaseModel):
     enabled: bool = False
     pan115Cookie: str = ""
@@ -1293,15 +1281,6 @@ class TransferLocalTaskRequest(BaseModel):
 class Transfer123to115TaskRequest(BaseModel):
     sourceDirId: str = "0"
     targetUserId: Optional[int] = None
-
-
-class PoolReuseRequest(BaseModel):
-    dirId: str = "0"
-    items: List[Dict[str, Any]] = []
-
-
-class PoolTokenRequest(BaseModel):
-    token: str = ""
 
 
 class Pan115QrSessionRequest(BaseModel):
@@ -1870,99 +1849,13 @@ async def empty_pan115_helper_recycle() -> Dict[str, Any]:
     return {**result, "actionOk": bool(result.get("ok")), "ok": True}
 
 
-@app.get("/api/pan115-helper/dlinks")
-async def get_pan115_helper_dlinks(request: Request) -> Dict[str, Any]:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    if not helper.get("enabled"):
-        return {"ok": True, "enabled": False, "message": "115 助手未启用"}
-    try:
-        return read_directlink_status(helper, request)
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-
-
-@app.post("/api/pan115-helper/dlinks/offline")
-async def submit_pan115_helper_dlinks_offline(request: Pan115DirectLinkOfflineRequest, http_request: Request) -> Dict[str, Any]:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        result = await submit_directlink_offline(helper, request.keys, http_request)
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    return {**result, "actionOk": bool(result.get("ok")), "ok": True}
-
-
-@app.post("/api/pan115-helper/urls/offline")
-async def submit_pan115_helper_urls_offline(request: Pan115UrlOfflineRequest) -> Dict[str, Any]:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        result = await submit_arbitrary_urls_offline(helper, request.urls)
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    return {**result, "actionOk": bool(result.get("ok")), "ok": True}
-
-
-@app.get("/dlink/{rel:path}")
-async def get_directlink_file(rel: str) -> FileResponse:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        return await serve_directlink_file(helper, rel)
-    except Exception as error:
-        raise HTTPException(status_code=404, detail=str(error))
-
-
 async def _authorized_pan123_client() -> Any:
     """返回已授权的 123 OpenAPI 客户端（复用 123→115 搬运通道的授权登录态）。
 
-    直链代理 / 网盘列目录 / 推离线都依赖这个登录态；未授权时 create_status_pan123_client
-    会抛 RuntimeError，由调用方转成 HTTPException 呈现给前端。
+    网盘列目录依赖这个登录态；未授权时 create_status_pan123_client 会抛
+    RuntimeError，由调用方转成 HTTPException 呈现给前端。
     """
     return await transfer_service.create_status_pan123_client()
-
-
-@app.get("/dpan/123/{file_id}")
-async def proxy_pan123_file(file_id: int, request: Request):
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        client = await _authorized_pan123_client()
-        return await proxy_pan123_download(client, helper, file_id, request)
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=502, detail=str(error))
-
-
-@app.get("/api/pan115-helper/pan123/dlinks")
-async def get_pan115_helper_pan123_dlinks(request: Request) -> Dict[str, Any]:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        client = await _authorized_pan123_client()
-        return await list_pan123_links(client, helper, request)
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-
-
-@app.post("/api/pan115-helper/pan123/dlinks/offline")
-async def submit_pan115_helper_pan123_dlinks_offline(request: Pan115DirectLinkOfflineRequest, http_request: Request) -> Dict[str, Any]:
-    submission = store.read_submission_config()
-    helper = submission.get("pan115Helper") if isinstance(submission.get("pan115Helper"), dict) else {}
-    try:
-        client = await _authorized_pan123_client()
-        result = await submit_pan123_offline(client, helper, request.keys, http_request)
-    except HTTPException:
-        raise
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    return {**result, "actionOk": bool(result.get("ok")), "ok": True}
 
 
 @app.get("/api/pan115-helper/pan123/browse")
@@ -2027,68 +1920,12 @@ async def create_pan123to115_transfer_task(request: Transfer123to115TaskRequest)
     return {"ok": True, "task": task}
 
 
-@app.get("/api/pool/search")
-async def search_sha1_pool(keyword: str = "", limit: int = 50) -> Dict[str, Any]:
-    """秒传池目录搜索（仅管理员 Token 可用，守则见 sha1_pool 模块注释）。"""
-    return await sha1_pool.pool_search_client.search(keyword, limit)
-
-
+# --- 影库（movie library）----------------------------------------------------
 def _mask_token(token: str) -> Optional[str]:
     token = str(token or "").strip()
     return f"{token[:8]}…" if len(token) > 12 else None
 
 
-@app.get("/api/pool/token")
-async def read_pool_token() -> Dict[str, Any]:
-    override = str(store.read_value("sha1PoolTokenOverride") or "").strip()
-    return {
-        "override": bool(override),
-        "overridePreview": _mask_token(override),
-        "defaultPreview": _mask_token(str(os.environ.get("SHA1_POOL_API_TOKEN") or "")),
-    }
-
-
-@app.post("/api/pool/token")
-async def write_pool_token(request: PoolTokenRequest) -> Dict[str, Any]:
-    token = str(request.token or "").strip()
-    if len(token) < 20:
-        raise HTTPException(status_code=400, detail="Token 看起来不对：长度应不少于 20 个字符")
-    store.write_value("sha1PoolTokenOverride", token)
-    sha1_cloud.set_pool_token_override(token)
-    sha1_pool.pool_search_client.reset_state()
-    logger.info("秒传池 Token 已切换为自定义 Token（前缀 %s…），目录搜索已按新 Token 权限工作", token[:8])
-    return {"ok": True, "override": True, "overridePreview": _mask_token(token)}
-
-
-@app.delete("/api/pool/token")
-async def reset_pool_token() -> Dict[str, Any]:
-    store.delete_value("sha1PoolTokenOverride")
-    sha1_cloud.set_pool_token_override(None)
-    sha1_pool.pool_search_client.reset_state()
-    logger.info("秒传池 Token 已重置为安装包内置的默认 Token")
-    return {"ok": True, "override": False}
-
-
-@app.post("/api/pool/reuse")
-async def reuse_sha1_pool_items(request: PoolReuseRequest) -> Dict[str, Any]:
-    try:
-        client = await _authorized_pan123_client()
-        results = await sha1_pool.reuse_via_sha1(client, str(request.dirId or "0"), request.items)
-    except HTTPException:
-        raise
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    except Exception as error:
-        raise HTTPException(status_code=400, detail=str(error))
-    hit = sum(1 for item in results if item.get("ok"))
-    logger.info(
-        "秒传池秒传完成：成功 %d/%d → 123 目录 %s（未命中的内容 123 已不存在）",
-        hit, len(results), str(request.dirId or "0"),
-    )
-    return {"ok": True, "results": results}
-
-
-# --- 影库（movie library）----------------------------------------------------
 # 影库数据接口在配置了访问令牌后必须带令牌（?token= 或 Bearer），
 # 供油猴脚本/远程浏览器随时随地搜索转存；管理类接口与本客户端其他本地接口一致不设门槛。
 

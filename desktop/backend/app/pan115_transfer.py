@@ -4,7 +4,7 @@ import json
 import os
 import re
 import time
-from typing import Any, Dict, Iterable, List, Optional, Set, TypedDict
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, TypedDict
 
 import httpx
 from urllib.parse import parse_qs, quote, urlparse, urlencode
@@ -148,8 +148,10 @@ class Pan115TransferClient:
         await self._client.aclose()
 
     async def inspect_and_flatten(
-        self, link: Pan115ShareLink
+        self, link: Pan115ShareLink,
+        on_file: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
+        """遍历分享目录。传 on_file 时逐个文件回调（边发现边搬），不再全量收集。"""
         if not self._cookie.strip():
             raise ValueError("请先配置 115 Cookie")
         if not link.get("receive_code"):
@@ -187,16 +189,18 @@ class Pan115TransferClient:
                     file_id = str(item.get("fid") or "")
                     if not file_id:
                         continue
-                    files.append(
-                        {
-                            "id": file_id,
-                            "name": name,
-                            "size": int(item.get("s") or 0),
-                            "sha1": str(item.get("sha")).lower() if item.get("sha") else None,
-                            "path": path,
-                            "status": "pending",
-                        }
-                    )
+                    record: Dict[str, Any] = {
+                        "id": file_id,
+                        "name": name,
+                        "size": int(item.get("s") or 0),
+                        "sha1": str(item.get("sha")).lower() if item.get("sha") else None,
+                        "path": path,
+                        "status": "pending",
+                    }
+                    if on_file is not None:
+                        await on_file(record)
+                    else:
+                        files.append(record)
                 offset += len(page_list)
                 total_count = int(page_data.get("count") or len(page_list))
                 if not page_list or offset >= total_count:
@@ -211,7 +215,9 @@ class Pan115TransferClient:
         path_115: str,
         exclude_suffixes: Optional[Iterable[str]] = None,
         exclude_cids: Optional[Iterable[str]] = None,
+        on_file: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
+        """遍历 115 本地盘目录。传 on_file 时逐个文件回调（边发现边搬）。"""
         if not self._cookie.strip():
             raise ValueError("请先配置 115 Cookie")
 
@@ -269,7 +275,10 @@ class Pan115TransferClient:
                         file["pickCode"] = pick_code  # type: ignore[typeddict-unknown-key]
                     file["sourceType"] = "115_local"  # type: ignore[typeddict-unknown-key]
                     file["localFileId"] = file_id  # type: ignore[typeddict-unknown-key]
-                    files.append(file)
+                    if on_file is not None:
+                        await on_file(file)
+                    else:
+                        files.append(file)
                 offset += len(items)
                 count = _local_list_count(page, len(items))
                 if not items or offset >= count:

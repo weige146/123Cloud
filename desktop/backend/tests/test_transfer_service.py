@@ -412,8 +412,13 @@ class TransferServiceTests(unittest.TestCase):
             async def offline_submit_pacing(self):
                 yield
 
-            async def _inspect_pan115_share(self, task, link, accounts, fallback_cookie):
-                return {"accountIndex": 0, "inspection": {"title": "Demo", "files": files}}
+            async def _inspect_pan115_share(self, task, link, accounts, fallback_cookie, on_file=None):
+                if on_file is None:
+                    return {"accountIndex": 0, "inspection": {"title": "Demo", "files": files}}
+                # 模拟"边遍历边回调"：每发现一个文件立刻交给管线
+                for file in files:
+                    await on_file(file)
+                return {"accountIndex": 0, "inspection": {"title": "Demo", "files": []}}
 
         stub = PipelineServiceStub()
         task = {
@@ -432,6 +437,238 @@ class TransferServiceTests(unittest.TestCase):
         }
         pipeline = TransferPipeline(stub, task, {"targetDirId": "0", "offlinePollMs": 2000, "offlineMaxPolls": 60, "concurrency": concurrency})
         return pipeline, stub, task
+
+    def test_pipeline_processes_one_file_at_a_time_and_blocks_at_capacity(self):
+        """逐文件流水：秒传→离线一个文件走完再吃下一个，凑满并发就先堵住。
+
+        这里把并发压到 2：任何新文件开跑前，离线流程里未落地的文件数都必须
+        小于 2（否则说明没堵住，一口气又吃了第三个）。
+        """
+        async def run() -> None:
+            files = [
+                {
+                    "id": str(index),
+                    "name": f"episode-{index}.mkv",
+                    "size": index * 1024,
+                    "path": ["Season 1"],
+                    "status": "pending",
+                    "sourceType": "115_share",
+                }
+                for index in range(1, 5)
+            ]
+            pan123 = AsyncMock()
+            pan123.clientKind = "openapi"
+            pan123.ensure_path.return_value = "99"
+            created: list[dict] = []
+            task_ids = iter([201, 202, 203, 204])
+
+            async def list_files(dir_id):
+                if str(dir_id) == "99":
+                    return [dict(item) for item in created]
+                return []
+
+            async def create_offline(_url, _dir_id, filename):
+                created.append({"fileId": 300 + len(created), "filename": filename, "size": next(s for s in [1024, 2048, 3072, 4096] if s not in [c["size"] for c in created]), "type": 0})
+                return next(task_ids)
+
+            pan123.list_files.side_effect = list_files
+            pan123.create_offline_download.side_effect = create_offline
+            pan123.find_file_by_size.return_value = None
+
+            pipeline, _stub, task = self._make_pipeline(files, pan123, concurrency=2)
+            pipeline.offline.max_inflight = 2
+            starts: list[int] = []
+            original_reuse = pipeline._reuse_one
+
+            async def spy_reuse(file):
+                starts.append(pipeline.offline.unresolved_count())
+                return await original_reuse(file)
+
+            pipeline._reuse_one = spy_reuse
+            with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
+                    patch("app.transfer_pipeline._delay", new=AsyncMock()):
+                await pipeline.run()
+
+            self.assertEqual(len(starts), 4)
+            # 每次开始新文件时，离线流程里最多只有 1 个还没落地
+            self.assertTrue(all(count < 2 for count in starts), starts)
+            self.assertEqual(pan123.create_offline_download.await_count, 4)
+            self.assertTrue(all(file["status"] == "success" for file in task["files"]))
+
+        asyncio.run(run())
+
+    def test_pipeline_streams_and_starts_first_file_before_discovery_ends(self):
+        """边发现边搬：第一个文件一列出来就开搬，不等整棵目录树遍历完。"""
+        async def run() -> None:
+            files = [
+                {"id": "1", "name": "episode-1.mkv", "size": 1024, "path": [], "status": "pending",
+                 "sourceType": "115_share", "sha1": "a" * 40},
+                {"id": "2", "name": "episode-2.mkv", "size": 2048, "path": [], "status": "pending",
+                 "sourceType": "115_share", "sha1": "b" * 40},
+            ]
+            pan123 = AsyncMock()
+            pan123.clientKind = "openapi"
+            pan123.ensure_path.return_value = "99"
+            pan123.list_files.return_value = []
+            pan123.sha1_reuse.side_effect = [9001, 9002]
+            pan123.find_file_by_size.return_value = None
+
+            pipeline, stub, task = self._make_pipeline(files, pan123)
+            reused: list[str] = []
+            original_reuse = pipeline._reuse_one
+
+            async def spy_reuse(file):
+                reused.append(file["id"])
+                return await original_reuse(file)
+
+            pipeline._reuse_one = spy_reuse
+            first_reused = asyncio.Event()
+
+            async def inspect(_task, _link, _accounts, _cookie, on_file=None):
+                await on_file(files[0])
+                # 第一个文件已经丢进队列：此处必须能在遍历结束前看到它被搬运
+                await asyncio.wait_for(first_reused.wait(), timeout=2)
+                await on_file(files[1])
+                return {"accountIndex": 0, "inspection": {"title": "Demo", "files": []}}
+
+            stub._inspect_pan115_share = inspect
+
+            async def watch() -> None:
+                while not reused:
+                    await asyncio.sleep(0.01)
+                first_reused.set()
+
+            watcher = asyncio.create_task(watch())
+            with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
+                    patch("app.transfer_pipeline._delay", new=AsyncMock()):
+                await asyncio.gather(pipeline.run(), watcher)
+
+            self.assertEqual(reused, ["1", "2"])
+            self.assertEqual(task["totalFiles"], 2)
+            self.assertTrue(all(file["status"] == "success" for file in task["files"]))
+
+        asyncio.run(run())
+
+    def test_pipeline_stops_discovery_when_offline_capacity_is_full(self):
+        """背压：离线流程凑满并发且都没落地时，目录遍历必须停下来等（不把整盘读完）。"""
+        async def run() -> None:
+            sizes = {f"episode-{index}.mkv": index * 1024 for index in range(1, 6)}
+            files = [
+                {"id": str(index), "name": f"episode-{index}.mkv", "size": sizes[f"episode-{index}.mkv"],
+                 "path": [], "status": "pending", "sourceType": "115_share"}
+                for index in range(1, 6)
+            ]
+            pan123 = AsyncMock()
+            pan123.clientKind = "openapi"
+            pan123.ensure_path.return_value = "99"
+            created: list[dict] = []
+            allow_landing = {"value": False}
+
+            async def list_files(dir_id):
+                return [dict(item) for item in created] if allow_landing["value"] else []
+
+            async def create_offline(_url, _dir_id, filename):
+                created.append({"fileId": 300 + len(created), "filename": filename, "size": sizes[filename], "type": 0})
+                return 400 + len(created)
+
+            pan123.list_files.side_effect = list_files
+            pan123.create_offline_download.side_effect = create_offline
+            pan123.find_file_by_size.return_value = None
+
+            pipeline, stub, task = self._make_pipeline(files, pan123, concurrency=1)
+            pipeline.offline.max_inflight = 1
+            discovered = {"count": 0}
+
+            async def inspect(_task, _link, _accounts, _cookie, on_file=None):
+                for file in files:
+                    await on_file(file)
+                    discovered["count"] += 1
+                return {"accountIndex": 0, "inspection": {"title": "Demo", "files": []}}
+
+            stub._inspect_pan115_share = inspect
+
+            async def controller() -> None:
+                for _ in range(600):
+                    if discovered["count"] >= 3:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)
+                # 并发为 1：1 个已提交在飞 + 1 个被堵住的 worker + 最多 2 个队列预取，
+                # 遍历绝不能把 5 个文件一口气读完
+                self.assertLess(discovered["count"], 5)
+                self.assertGreaterEqual(discovered["count"], 3)
+                self.assertEqual(pan123.create_offline_download.await_count, 1)
+                allow_landing["value"] = True
+
+            async def fast_delay(_ms):
+                # 让出事件循环：离线完成检测和遍历/搬运才能交替推进
+                await asyncio.sleep(0.01)
+
+            with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
+                    patch("app.transfer_pipeline._delay", new=fast_delay):
+                await asyncio.gather(pipeline.run(), controller())
+
+            self.assertEqual(discovered["count"], 5)
+            self.assertEqual(pan123.create_offline_download.await_count, 5)
+            self.assertTrue(all(file["status"] == "success" for file in task["files"]))
+            self.assertEqual(task["totalFiles"], 5)
+
+        asyncio.run(run())
+
+    def test_phase_stream_merges_pending_files_from_previous_run(self):
+        """断点续跑：旧记录里的未完成文件先搬，新遍历到的同 key 文件不重复入队。"""
+        async def run() -> None:
+            old_file = {
+                "id": "old", "name": "old.mkv", "size": 4096, "path": ["Season 1"],
+                "status": "pending", "sourceType": "115_share", "sha1": "c" * 40,
+            }
+            new_files = [
+                {"id": "new-1", "name": "new-1.mkv", "size": 1024, "path": [], "status": "pending",
+                 "sourceType": "115_share", "sha1": "d" * 40},
+                {"id": "new-2", "name": "new-2.mkv", "size": 2048, "path": [], "status": "pending",
+                 "sourceType": "115_share", "sha1": "e" * 40},
+            ]
+            pan123 = AsyncMock()
+            pan123.clientKind = "openapi"
+            pan123.ensure_path.return_value = "99"
+            pan123.list_files.return_value = []
+            pan123.sha1_reuse.return_value = 9500
+            pan123.find_file_by_size.return_value = None
+
+            pipeline, stub, task = self._make_pipeline(new_files, pan123)
+            task["files"] = [old_file]
+            task["totalFiles"] = 1
+            with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
+                    patch("app.transfer_pipeline._delay", new=AsyncMock()):
+                await pipeline.run()
+
+            self.assertEqual(task["totalFiles"], 3)
+            self.assertEqual(len(task["files"]), 3)
+            self.assertTrue(all(file["status"] == "success" for file in task["files"]))
+            self.assertEqual({file["id"] for file in task["files"]}, {"old", "new-1", "new-2"})
+
+        asyncio.run(run())
+
+    def test_save_progress_throttles_full_task_rewrites_on_large_tasks(self):
+        """大任务（>300 个文件）时按间隔落库，不再每搬一个文件就全量重写 JSON。"""
+        async def run() -> None:
+            files = [
+                {"id": str(index), "name": f"episode-{index}.mkv", "size": 1024, "path": [],
+                 "status": "pending", "sourceType": "115_share"}
+                for index in range(400)
+            ]
+            pipeline, stub, task = self._make_pipeline(files, AsyncMock())
+            task["files"] = files
+            task["totalFiles"] = len(files)
+            await pipeline._save_progress(force=True)
+            for _ in range(50):
+                ok = await pipeline._save_progress()
+                self.assertTrue(ok)
+            # 连续调用间隔远小于节流阈值：只有 force 那一次真正落库
+            self.assertEqual(len(stub.saved_tasks), 1)
+            self.assertEqual(task["doneFiles"], 0)
+
+        asyncio.run(run())
 
     def test_pipeline_submits_one_offline_task_per_file(self):
         async def run() -> None:
@@ -912,8 +1149,16 @@ class TransferServiceTests(unittest.TestCase):
             self.assertEqual(service._account_health, {})
 
     # ------------------------------------------------------------------
-    # 共享 SHA1 库接入：管线侧的安全边界
+    # 115→123 只用本地学习表：管线侧不查询、不回写任何远程共享库
     # ------------------------------------------------------------------
+    def test_pipeline_has_no_remote_pool_client(self):
+        """共享 SHA1 库已整体移除：搬运管线与调度层都不应再挂 sha1_cloud。"""
+        import app.transfer_pipeline as pipeline_module
+        import app.transfer_service as service_module
+
+        self.assertFalse(hasattr(pipeline_module, "sha1_cloud"))
+        self.assertFalse(hasattr(service_module, "sha1_cloud"))
+
     def _make_reuse_pipeline(self, pan123, cached_hash=None):
         """直接驱动 _reuse_one 用的最小管线：pan123 已就位，本地学习表按 cached_hash 应答。"""
         pipeline, stub, task = self._make_pipeline([], pan123)
@@ -924,8 +1169,8 @@ class TransferServiceTests(unittest.TestCase):
         stub.known_calls = []
         stub.deletion_calls = []
 
-        async def remember(file, pan123_file, share_to_cloud=False):
-            stub.remember_calls.append((pan123_file.get("fileId"), share_to_cloud))
+        async def remember(file, pan123_file):
+            stub.remember_calls.append(pan123_file.get("fileId"))
 
         async def remember_known(file, etag, *args, **kwargs):
             stub.known_calls.append((etag, args, kwargs))
@@ -946,18 +1191,17 @@ class TransferServiceTests(unittest.TestCase):
             "sourceType": "115_share", "sha1": "b" * 40, "targetDirId": "99",
         }
 
-    def test_shared_etag_that_fails_md5_reuse_is_dropped_before_offline(self):
-        """共享库 etag 秒传失败：丢掉未验证映射，避免重试复用、避免标记残留误伤自动删源。"""
+    def test_local_table_miss_goes_offline_without_md5_probe(self):
+        """本地学习表没有记录：不再去远程库查 etag，直接转离线下载。"""
         async def run() -> None:
             pan123 = AsyncMock()
             pan123.sha1_reuse.return_value = None
             pan123.md5_reuse.return_value = None
             pipeline, stub, _task = self._make_reuse_pipeline(pan123)
             file = self._reuse_file()
-            with patch("app.transfer_pipeline.sha1_cloud.lookup_etag_by_sha1", new=AsyncMock(return_value="a" * 32)):
-                result = await pipeline._reuse_one(file)
+            result = await pipeline._reuse_one(file)
             self.assertEqual(result, "offline")
-            pan123.md5_reuse.assert_awaited_once_with("99", "episode.mkv", "a" * 32, 1024)
+            pan123.md5_reuse.assert_not_awaited()
             self.assertNotIn("md5", file)
             self.assertNotIn("md5Source", file)
             self.assertEqual(stub.remember_calls, [])
@@ -965,39 +1209,16 @@ class TransferServiceTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_shared_etag_hit_never_learns_locally_or_deletes_source(self):
-        """共享库命中的 MD5 秒传：不写本地学习表、不触发自动删源，来源标记保留在 file 上随任务持久化。"""
-        async def run() -> None:
-            pan123 = AsyncMock()
-            pan123.sha1_reuse.return_value = None
-            pan123.md5_reuse.return_value = 555
-            pipeline, stub, _task = self._make_reuse_pipeline(pan123)
-            file = self._reuse_file()
-            with patch("app.transfer_pipeline.sha1_cloud.lookup_etag_by_sha1", new=AsyncMock(return_value="a" * 32)):
-                result = await pipeline._reuse_one(file)
-            self.assertEqual(result, "reused")
-            self.assertEqual(file["method"], "md5_reuse_shared")
-            self.assertEqual(file["md5Source"], "shared_db")
-            self.assertEqual(file["pan123FileId"], 555)
-            self.assertEqual(stub.known_calls, [])
-            self.assertEqual(stub.remember_calls, [])
-            self.assertEqual(stub.deletion_calls, [])
-
-        asyncio.run(run())
-
-    def test_local_learning_hit_is_not_pushed_to_shared_db(self):
-        """本地学习表命中：不问共享库，也不带任何回写共享库的意图（本地表可能混有名称/大小推断）。"""
+    def test_local_learning_hit_reuses_and_updates_local_table(self):
+        """本地学习表命中：MD5 秒传成功，只更新本地学习表并正常触发删源。"""
         async def run() -> None:
             pan123 = AsyncMock()
             pan123.sha1_reuse.return_value = None
             pan123.md5_reuse.return_value = 556
             pipeline, stub, _task = self._make_reuse_pipeline(pan123, cached_hash={"etag": "c" * 32})
             file = self._reuse_file()
-            lookup = AsyncMock(return_value="a" * 32)
-            with patch("app.transfer_pipeline.sha1_cloud.lookup_etag_by_sha1", new=lookup):
-                result = await pipeline._reuse_one(file)
+            result = await pipeline._reuse_one(file)
             self.assertEqual(result, "reused")
-            lookup.assert_not_awaited()
             self.assertEqual(file["method"], "md5_reuse")
             self.assertNotIn("md5Source", file)
             self.assertEqual(stub.known_calls, [("c" * 32, (), {})])
@@ -1005,64 +1226,64 @@ class TransferServiceTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_sha1_reuse_shares_etag_only_for_the_reused_object(self):
-        """SHA1 秒传后按名字+大小回查 etag：回查到的就是刚秒传出的对象才回写共享库。"""
+    def test_sha1_reuse_only_learns_locally(self):
+        """SHA1 秒传成功后按名字+大小回查 etag：结果只写本地学习表。"""
         async def run() -> None:
-            for listed_id, expected_share in ((777, True), (778, False)):
-                pan123 = AsyncMock()
-                pan123.sha1_reuse.return_value = 777
-                pan123.list_files.return_value = [
-                    {"fileId": listed_id, "filename": "episode.mkv", "size": 1024, "type": 0, "etag": "d" * 32},
-                ]
-                pipeline, stub, _task = self._make_reuse_pipeline(pan123)
-                file = self._reuse_file()
-                result = await pipeline._reuse_one(file)
-                self.assertEqual(result, "reused")
-                self.assertEqual(file["method"], "sha1_reuse")
-                self.assertEqual(stub.remember_calls, [(listed_id, expected_share)])
+            pan123 = AsyncMock()
+            pan123.sha1_reuse.return_value = 777
+            pan123.list_files.return_value = [
+                {"fileId": 777, "filename": "episode.mkv", "size": 1024, "type": 0, "etag": "d" * 32},
+            ]
+            pipeline, stub, _task = self._make_reuse_pipeline(pan123)
+            file = self._reuse_file()
+            result = await pipeline._reuse_one(file)
+            self.assertEqual(result, "reused")
+            self.assertEqual(file["method"], "sha1_reuse")
+            self.assertEqual(stub.remember_calls, [777])
 
         asyncio.run(run())
 
-    def test_offline_completion_shares_only_when_matched_by_name(self):
-        """离线落盘按候选名+大小命中才回写共享库；按大小兜底认领的只进本地学习表。"""
-        async def run_case(listed_name: str, expected_share: bool) -> None:
-            files = [{"id": "1", "name": "episode.mkv", "size": 1024, "path": [], "status": "pending", "sourceType": "115_share"}]
-            pan123 = AsyncMock()
-            pan123.clientKind = "openapi"
-            pan123.ensure_path.return_value = "9"
-            state = {"downloaded": False}
-            listed = {"fileId": 99, "filename": listed_name, "size": 1024, "type": 0, "etag": "e" * 32}
-
-            async def list_files(dir_id):
-                return [listed] if state["downloaded"] else []
-
-            async def create_offline(_url, _dir_id, _filename):
-                state["downloaded"] = True
-                return 123
-
-            async def find_file_by_size(*args, **kwargs):
-                return listed if state["downloaded"] else None
-
-            pan123.list_files.side_effect = list_files
-            pan123.create_offline_download.side_effect = create_offline
-            pan123.find_file_by_size.side_effect = find_file_by_size
-
-            pipeline, stub, task = self._make_pipeline(files, pan123)
-            calls = []
-
-            async def remember(file, pan123_file, share_to_cloud=False):
-                calls.append((pan123_file.get("fileId"), share_to_cloud))
-
-            stub._remember_transfer_hash = remember
-            with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
-                    patch("app.transfer_pipeline._delay", new=AsyncMock()):
-                await pipeline.run()
-            self.assertEqual(task["files"][0]["status"], "success")
-            self.assertEqual(calls, [(99, expected_share)])
-
+    def test_offline_completion_learns_locally(self):
+        """离线落盘认领成功后只写本地学习表（按名命中或按大小兜底都一样）。"""
         async def run() -> None:
-            await run_case("episode.mkv", True)
-            await run_case("renamed-by-123.mkv", False)
+
+            async def run_case(listed_name: str) -> None:
+                files = [{"id": "1", "name": "episode.mkv", "size": 1024, "path": [], "status": "pending", "sourceType": "115_share"}]
+                pan123 = AsyncMock()
+                pan123.clientKind = "openapi"
+                pan123.ensure_path.return_value = "9"
+                state = {"downloaded": False}
+                listed = {"fileId": 99, "filename": listed_name, "size": 1024, "type": 0, "etag": "e" * 32}
+
+                async def list_files(dir_id):
+                    return [listed] if state["downloaded"] else []
+
+                async def create_offline(_url, _dir_id, _filename):
+                    state["downloaded"] = True
+                    return 123
+
+                async def find_file_by_size(*args, **kwargs):
+                    return listed if state["downloaded"] else None
+
+                pan123.list_files.side_effect = list_files
+                pan123.create_offline_download.side_effect = create_offline
+                pan123.find_file_by_size.side_effect = find_file_by_size
+
+                pipeline, stub, task = self._make_pipeline(files, pan123)
+                calls = []
+
+                async def remember(file, pan123_file):
+                    calls.append(pan123_file.get("fileId"))
+
+                stub._remember_transfer_hash = remember
+                with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
+                        patch("app.transfer_pipeline._delay", new=AsyncMock()):
+                    await pipeline.run()
+                self.assertEqual(task["files"][0]["status"], "success")
+                self.assertEqual(calls, [99])
+
+            await run_case("episode.mkv")
+            await run_case("renamed-by-123.mkv")
 
         asyncio.run(run())
 

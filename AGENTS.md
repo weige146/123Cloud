@@ -45,8 +45,8 @@ Windows 包无法在 macOS 上交叉构建（PyInstaller 限制），由 CI 在 
 
 - `desktop/backend/app/main.py` — FastAPI 路由层；投稿/搬运的统一分流入口是 `route_submission_text`（油猴脚本 `POST /api/submission/submit` 与后台提交共用）。
 - `desktop/backend/app/transfer_service.py` — 搬运任务调度门面：入队、去重、并发、暂停窗口、115 账号池健康、直链轮换、通知钩子。
-- `desktop/backend/app/transfer_pipeline.py` — 单次搬运的六阶段管线：解析 → 规划 → 秒传 → 离线 → 等待 → 收尾；`OfflineDownloadManager` 滚动提交 + 统一等待（同时在 123 排队的离线任务数上限 = 后台"并发"配置 1-5，完成一个自动补交；完成判定 = 列目录 + 大小比对；名额池自 1.4.10 起全局跨任务共享）。
-- `desktop/backend/app/sha1_cloud.py` — 共享 SHA1 秒传库客户端（API 客户端 `Sha1ApiClient` 优先，数据库直连 `Sha1CloudClient` 仅兼容旧 SHA1DB_* 配置；全部网络操作尽力而为、按未命中处理，连败熔断：API 5 次/5 分钟、DB 3 次/10 分钟）。
+- `desktop/backend/app/transfer_pipeline.py` — 单次搬运管线：**边遍历边搬（流式发现）**——列目录拿到第一个文件就开始搬，不等整棵目录树列完；每发现一个文件丢进有界队列，N 个 worker 同时走「秒传 → 未命中立刻提交 123 离线」（N = 后台"并发"配置 1-5），队列满或离线凑满 N 个时遍历自动停下等位置（背压），落地一个再补一个 → 等待收尾。大任务的任务记录按间隔节流落库，避免每搬一个文件就全量重写 JSON；`OfflineDownloadManager` 统一等待（同时在 123 排队的离线任务数上限 = 同一并发配置；完成判定 = 列目录 + 大小比对；名额池全局跨任务共享）。
+- **共享 SHA1 秒传池已整体移除（2026-12-13）**：`sha1_cloud` / `sha1_pool` / `sha1_pool_api` 三个模块、`/api/pool/*` 路由、设置页「秒传池密钥」、115 中心「秒传池」页、Electron 的 `SHA1DB_*` / `SHA1_POOL_API_*` 环境注入与随包 CA 全部删掉。搬运两个方向的秒传只查本地学习表 `transfer_hashes`：115→123 用 `(sha1,size)` 查 etag，123→115 用 `(etag,size)` / `(name,size)` 查 sha1；命中与学习都在本机，不联网。
 - `desktop/backend/app/logsetup.py` — 统一日志：控制台 + 落盘轮转 + 内存环形缓冲（`GET /api/logs`）。应用日志必须是**大白话流程叙述**，第三方库一律降噪到 WARNING。
 - `desktop/backend/app/telegram_session.py` — TG 用户 Session 获取：手机号 → 验证码 →（可选两步验证密码）→ StringSession，登录会话只在内存里活 10 分钟。配套接口在 main.py：`/api/submission/telegram/session/start|verify|cancel`；登录成功后 session 由后端直接写回投稿配置的 `telegramApi`，并调 `reset_telegram_client_state()` 让旧帖清理的 client 单例重建。
 - 离线等待阶段**不打印心跳日志**：后台「离线轮询间隔」默认 15 秒，每轮一条「…秒后再检查」会把每个文件的成功/失败全部淹掉。现在只保留成功/失败；每 60 秒做一次静默存档，仅用于及时感知任务被删除/取消。
