@@ -1,13 +1,20 @@
 import asyncio
 import base64
+import hashlib
+import ipaddress
 import json
+import logging
+import math
 import os
+import random
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, TypedDict
 
 import httpx
 from urllib.parse import parse_qs, quote, urlparse, urlencode
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -37,10 +44,25 @@ _LOCAL_GETID_URL = "https://webapi.115.com/files/getid"
 _LOCAL_DOWN_CHROME_URL = "https://proapi.115.com/app/chrome/downurl"
 _LOCAL_DELETE_URL = "https://webapi.115.com/rb/delete"
 _USER_INFO_URL = "https://my.115.com/?ct=ajax&ac=get_user_aq"
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """环境变量数值解析兜底：非法/inf/越界都不许在 import 期崩掉整个服务。"""
+    try:
+        value = float(str(os.environ.get(name, "")).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(lo, min(hi, int(value)))
+
+
 # 分享目录展开的页间节流与瞬时错误重试参数；目录多的分享连发请求会触发 115 风控
-PAN115_SHARE_LIST_INTERVAL_MS = int(os.environ.get("PAN115_SHARE_LIST_INTERVAL_MS", "300"))
-PAN115_SHARE_LIST_MAX_ATTEMPTS = int(os.environ.get("PAN115_SHARE_LIST_MAX_ATTEMPTS", "3"))
-PAN115_SHARE_LIST_RETRY_BASE_MS = int(os.environ.get("PAN115_SHARE_LIST_RETRY_BASE_MS", "2000"))
+PAN115_SHARE_LIST_INTERVAL_MS = _env_int("PAN115_SHARE_LIST_INTERVAL_MS", 300, 0, 10000)
+PAN115_SHARE_LIST_MAX_ATTEMPTS = _env_int("PAN115_SHARE_LIST_MAX_ATTEMPTS", 3, 1, 5)
+PAN115_SHARE_LIST_RETRY_BASE_MS = _env_int("PAN115_SHARE_LIST_RETRY_BASE_MS", 2000, 0, 30000)
+# 分页/递归安全上限：服务端忽略 offset 或目录成环时不许无限循环
+PAN115_MAX_LIST_PAGES = 5000
+PAN115_MAX_DIR_DEPTH = 64
+PAN115_DIR_CONCURRENCY = 3
 
 _G_KEY_L = bytes([0x78, 0x06, 0xAD, 0x4C, 0x33, 0x86, 0x5D, 0x18, 0x4C, 0x01, 0x3F, 0x46])
 _RSA_RAND_KEY = bytes(16)
@@ -90,14 +112,15 @@ class Pan115ShareLink(TypedDict):
 # ---------------------------------------------------------------------------
 def extract_115_links(text: str) -> List[Pan115ShareLink]:
     links: List[Pan115ShareLink] = []
-    seen: set = set()
+    seen: Dict[str, Pan115ShareLink] = {}
+    value = str(text or "")
+    matches = list(_SHARE_RE.finditer(value))
 
-    for match in _SHARE_RE.finditer(text):
+    for index, match in enumerate(matches):
         raw = _trim_link(match.group(0))
         share_code = _extract_share_code(raw)
-        if not share_code or share_code in seen:
+        if not share_code:
             continue
-        seen.add(share_code)
 
         receive_code = None
         try:
@@ -113,21 +136,35 @@ def extract_115_links(text: str) -> List[Pan115ShareLink]:
             receive_code = m.group(1) if m else None
 
         if receive_code is None:
-            m = _CODE_RE.search(text)
+            # 提取码只在本链接之后、下一个链接之前的片段里找，避免多链接串话；
+            # 单链接时兼容旧行为（全文找）；多链接时首个链接还可看它之前的片段
+            # （"提取码：xxxx 链接1 链接2" 这种写法，码不可能属于更早的链接）。
+            segment_end = matches[index + 1].start() if index + 1 < len(matches) else len(value)
+            m = _CODE_RE.search(value[match.end():segment_end])
+            if m is None and len(matches) == 1:
+                m = _CODE_RE.search(value)
+            if m is None and index == 0 and len(matches) > 1:
+                m = _CODE_RE.search(value[:match.start()])
             receive_code = m.group(1) if m else None
 
+        existing = seen.get(share_code.lower())
+        if existing is not None:
+            # 同一分享重复出现时，后一条可能才带提取码：补齐而不是丢弃
+            if receive_code and not existing.get("receive_code"):
+                existing["receive_code"] = receive_code
+                existing["clean_url"] = f"https://115cdn.com/s/{existing['share_code']}?password={quote(receive_code)}"
+            continue
         clean_url = f"https://115cdn.com/s/{share_code}"
         if receive_code:
             clean_url += f"?password={quote(receive_code)}"
-
-        links.append(
-            {
-                "url": raw,
-                "clean_url": clean_url,
-                "share_code": share_code,
-                "receive_code": receive_code,
-            }
-        )
+        link: Pan115ShareLink = {
+            "url": raw,
+            "clean_url": clean_url,
+            "share_code": share_code,
+            "receive_code": receive_code,
+        }
+        seen[share_code.lower()] = link
+        links.append(link)
 
     return links
 
@@ -138,14 +175,31 @@ def extract_115_links(text: str) -> List[Pan115ShareLink]:
 class Pan115TransferClient:
     def __init__(self, cookie: str, list_interval_ms: int = PAN115_SHARE_LIST_INTERVAL_MS):
         self._cookie = cookie
-        # 115 大分享单页响应大且慢，httpx 默认 5 秒读超时会直接掐断解析阶段
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0))
-        self._list_interval_ms = max(0, int(list_interval_ms))
+        # 115 大分享单页响应大且慢，httpx 默认 5 秒读超时会直接掐断解析阶段；
+        # 不跟随重定向：3xx 按错误抛，避免被重定向到内网地址（SSRF）且不复检
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False
+        )
+        self._list_interval_ms = max(0, min(10000, _int_value(list_interval_ms, PAN115_SHARE_LIST_INTERVAL_MS)))
         self._last_list_at = 0.0
         self._cached_user_id = ""
+        self._closed = False
 
     async def close(self) -> None:
-        await self._client.aclose()
+        # quiet + 幂等：finally 里重复 close / 已断开都不许掩盖原始异常
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._client.aclose()
+        except Exception:
+            pass
+
+    async def __aenter__(self) -> "Pan115TransferClient":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
 
     async def inspect_and_flatten(
         self, link: Pan115ShareLink,
@@ -162,50 +216,86 @@ class Pan115TransferClient:
         receive_code = link["receive_code"]
         root = await self._list(share_code, receive_code, "", 1000, 0)
 
-        root_data = root.get("data") or {}
-        title = (root_data.get("shareinfo") or {}).get("share_title")
-        actual_receive_code = (root_data.get("shareinfo") or {}).get("receive_code") or receive_code
+        root_data = root.get("data") if isinstance(root.get("data"), dict) else {}
+        share_info = root_data.get("shareinfo") if isinstance(root_data.get("shareinfo"), dict) else {}
+        title = share_info.get("share_title")
+        actual_receive_code = share_info.get("receive_code") or receive_code
 
-        # 根目录与子目录统一走翻页遍历，避免根条目超过 1000 时被静默截断
-        async def visit(dir_id: str, path: List[str], first_page: Optional[Dict[str, Any]] = None) -> None:
-            nonlocal files
+        visited_dirs: Set[str] = set()
+        seen_file_ids: Set[str] = set()
+        list_sem = asyncio.Semaphore(PAN115_DIR_CONCURRENCY)
+        emit_lock = asyncio.Lock()
+
+        # 根目录与子目录统一走翻页遍历，避免根条目超过 1000 时被静默截断；
+        # 子目录保守并发（信号量只罩列表请求，不罩递归，避免父占满名额死锁），
+        # on_file 仍串行回调，保持调用方背压/去重语义不变
+        async def visit(dir_id: str, path: List[str], first_page: Optional[Dict[str, Any]] = None, depth: int = 0) -> None:
+            if depth > PAN115_MAX_DIR_DEPTH:
+                raise ValueError(f"115 分享目录深度超过 {PAN115_MAX_DIR_DEPTH} 层，疑似目录成环，已停止遍历")
+            if dir_id in visited_dirs:
+                return
+            visited_dirs.add(dir_id)
             offset = 0
             page = first_page
-            while True:
+            page_signatures: Set[Any] = set()
+            for _page_no in range(PAN115_MAX_LIST_PAGES):
                 if page is None:
-                    page = await self._list(share_code, actual_receive_code, dir_id, 1000, offset)
-                page_data = page.get("data") or {}
-                page_list = page_data.get("list") or []
+                    async with list_sem:
+                        page = await self._list(share_code, actual_receive_code, dir_id, 1000, offset)
+                page_data = page.get("data") if isinstance(page.get("data"), dict) else {}
+                page_list = page_data.get("list") if isinstance(page_data.get("list"), list) else []
+                signature = tuple(
+                    str(item.get("cid") or item.get("fid") or item.get("n") or "") if isinstance(item, dict) else ""
+                    for item in page_list
+                )
+                if signature and signature in page_signatures:
+                    raise ValueError("115 分享列表分页重复（服务端未推进 offset），已停止遍历以免无限循环")
+                page_signatures.add(signature)
+                child_dirs: List[Any] = []
                 for item in page_list:
+                    if not isinstance(item, dict):
+                        continue
                     name = str(item.get("n") or "").strip()
                     if not name:
                         continue
-                    is_dir = int(item.get("fc", 1)) == 0
+                    is_dir = _int_value(item.get("fc"), 1) == 0
                     if is_dir:
                         child_dir_id = str(item.get("cid") or item.get("fid") or "")
-                        if child_dir_id:
-                            await visit(child_dir_id, [*path, name])
+                        if child_dir_id and child_dir_id not in visited_dirs:
+                            child_dirs.append((child_dir_id, [*path, name]))
                         continue
                     file_id = str(item.get("fid") or "")
-                    if not file_id:
+                    if not file_id or file_id in seen_file_ids:
                         continue
+                    seen_file_ids.add(file_id)
                     record: Dict[str, Any] = {
                         "id": file_id,
                         "name": name,
-                        "size": int(item.get("s") or 0),
+                        "size": _int_value(item.get("s"), 0),
                         "sha1": str(item.get("sha")).lower() if item.get("sha") else None,
                         "path": path,
                         "status": "pending",
                     }
-                    if on_file is not None:
-                        await on_file(record)
-                    else:
-                        files.append(record)
+                    async with emit_lock:
+                        if on_file is not None:
+                            await on_file(record)
+                        else:
+                            files.append(record)
+                if child_dirs:
+                    await _gather_children(
+                        [visit(cid, cpath, None, depth + 1) for cid, cpath in child_dirs]
+                    )
                 offset += len(page_list)
-                total_count = int(page_data.get("count") or len(page_list))
-                if not page_list or offset >= total_count:
+                # 本页不满 limit 即最后一页；count 只在与 offset 恰好相等时才可信，
+                # 缺失/偏小（只计文件不计目录等）时不能靠它截断满页
+                if len(page_list) < 1000:
+                    break
+                total_count = _int_value(page_data.get("count"), 0)
+                if total_count and offset == total_count:
                     break
                 page = None
+            else:
+                raise ValueError(f"115 分享列表分页超过 {PAN115_MAX_LIST_PAGES} 页，已停止遍历")
 
         await visit("", [], root)
         return {"title": title, "receive_code": actual_receive_code, "files": files}
@@ -227,10 +317,17 @@ class Pan115TransferClient:
         skipped_cids = {str(value).strip() for value in (exclude_cids or []) if str(value).strip()}
         files: List[TransferFile] = []
         dir_map: Dict[str, Dict[str, Any]] = {}
+        visited_dirs: Set[str] = set()
+        seen_file_ids: Set[str] = set()
+        list_sem = asyncio.Semaphore(PAN115_DIR_CONCURRENCY)
+        emit_lock = asyncio.Lock()
 
-        async def visit(dir_id: str, path: List[str], parent_dir_id: str) -> None:
-            if str(dir_id) in skipped_cids:
+        async def visit(dir_id: str, path: List[str], parent_dir_id: str, depth: int = 0) -> None:
+            if depth > PAN115_MAX_DIR_DEPTH:
+                raise ValueError(f"115 本地盘目录深度超过 {PAN115_MAX_DIR_DEPTH} 层，疑似目录成环，已停止遍历")
+            if str(dir_id) in skipped_cids or str(dir_id) in visited_dirs:
                 return
+            visited_dirs.add(str(dir_id))
             dir_map[str(dir_id)] = {
                 "cid": str(dir_id),
                 "parentCid": str(parent_dir_id),
@@ -238,23 +335,34 @@ class Pan115TransferClient:
                 "path": path,
             }
             offset = 0
-            while True:
-                page = await self.list_local_dir(dir_id, 1000, offset)
+            page_signatures: Set[Any] = set()
+            for _page_no in range(PAN115_MAX_LIST_PAGES):
+                async with list_sem:
+                    page = await self.list_local_dir(dir_id, 1000, offset)
                 items = _local_list_items(page)
+                signature = tuple(
+                    str(item.get("cid") or item.get("fid") or item.get("file_id") or item.get("n") or "")
+                    for item in items
+                )
+                if signature and signature in page_signatures:
+                    raise ValueError("115 本地盘列表分页重复（服务端未推进 offset），已停止遍历以免无限循环")
+                page_signatures.add(signature)
+                child_dirs: List[Any] = []
                 for item in items:
                     name = _local_item_name(item)
                     if not name:
                         continue
                     if _local_item_is_dir(item):
                         child_dir_id = _local_item_dir_id(item)
-                        if child_dir_id:
-                            await visit(child_dir_id, [*path, name], dir_id)
+                        if child_dir_id and child_dir_id not in visited_dirs and child_dir_id not in skipped_cids:
+                            child_dirs.append((child_dir_id, [*path, name]))
                         continue
                     if suffixes and _file_suffix(name) in suffixes:
                         continue
                     file_id = _local_item_file_id(item)
-                    if not file_id:
+                    if not file_id or file_id in seen_file_ids:
                         continue
+                    seen_file_ids.add(file_id)
                     file: TransferFile = {
                         "id": file_id,
                         "name": name,
@@ -275,14 +383,23 @@ class Pan115TransferClient:
                         file["pickCode"] = pick_code  # type: ignore[typeddict-unknown-key]
                     file["sourceType"] = "115_local"  # type: ignore[typeddict-unknown-key]
                     file["localFileId"] = file_id  # type: ignore[typeddict-unknown-key]
-                    if on_file is not None:
-                        await on_file(file)
-                    else:
-                        files.append(file)
+                    async with emit_lock:
+                        if on_file is not None:
+                            await on_file(file)
+                        else:
+                            files.append(file)
+                if child_dirs:
+                    await _gather_children(
+                        [visit(cid, cpath, dir_id, depth + 1) for cid, cpath in child_dirs]
+                    )
                 offset += len(items)
-                count = _local_list_count(page, len(items))
-                if not items or offset >= count:
+                if len(items) < 1000:
                     break
+                count = _local_list_count(page, 0)
+                if count and offset == count:
+                    break
+            else:
+                raise ValueError(f"115 本地盘列表分页超过 {PAN115_MAX_LIST_PAGES} 页，已停止遍历")
 
         await visit(root_cid, [], "")
         return {
@@ -311,6 +428,8 @@ class Pan115TransferClient:
         return str(file_id)
 
     async def list_local_dir(self, dir_id: str, limit: int, offset: int) -> Dict[str, Any]:
+        # 本地盘列表同样走共享节流：此前只有分享列表节流，本地遍历连发易触发风控
+        await self._throttle_share_list()
         return await self._request_json(
             _LOCAL_FILES_URL,
             "115 本地盘列表",
@@ -350,8 +469,9 @@ class Pan115TransferClient:
         if isinstance(data, str):
             try:
                 data = json.loads(pan115_rsa_decrypt(data))
-            except Exception:
-                pass
+            except Exception as error:
+                logger.warning("115 本地盘取直链 RSA 解密失败", extra={"error": str(error)})
+                raise ValueError("115 本地盘取直链响应解密失败（协议错误）") from error
         download_url = _extract_download_url(data)
         if not download_url:
             raise ValueError("115 本地盘未返回文件直链")
@@ -402,25 +522,37 @@ class Pan115TransferClient:
         }
 
         errors: List[str] = []
-        fetchers = [
-            lambda: self._fetch_app_download_url(payload, share_code, receive_code),
-            lambda: self._fetch_chrome_download_url(payload, share_code, receive_code),
-            lambda: self._fetch_web_download_url(payload, share_code, receive_code),
-        ]
+        fetcher_map = {
+            "app": lambda: self._fetch_app_download_url(payload, share_code, receive_code),
+            "chrome": lambda: self._fetch_chrome_download_url(payload, share_code, receive_code),
+            "web": lambda: self._fetch_web_download_url(payload, share_code, receive_code),
+        }
+        # 成功端点记忆/健康评分：上次成功的端点优先，少试错、少触发风控
+        fetchers = [(label, fetcher_map[label]) for label in order_pan115_download_endpoints(self._cookie, list(fetcher_map))]
 
-        for fetcher in fetchers:
+        for label, fetcher in fetchers:
             try:
                 download_url = await fetcher()
                 if not download_url:
+                    record_pan115_download_endpoint(self._cookie, label, False)
+                    errors.append(f"{label}：未返回直链")
                     continue
                 if _is_private_download_url(download_url):
-                    errors.append("115 返回了局域网直链，已跳过")
+                    record_pan115_download_endpoint(self._cookie, label, False)
+                    errors.append(f"{label}：115 返回了局域网直链，已跳过")
                     continue
+                record_pan115_download_endpoint(self._cookie, label, True)
                 return download_url
             except Exception as error:
-                errors.append(str(error))
+                # 账号失效/分享失效/限流换端点也一样，立即短路，别三端点全试
+                # 再拼一串重复错误（还会加重限流、误伤账号池判断）；这类错误与
+                # 端点健康无关，不记失败分
+                if classify_pan115_account_error(error) in ("expired", "share_gone") or is_pan115_rate_limited_error(error):
+                    raise
+                record_pan115_download_endpoint(self._cookie, label, False)
+                errors.append(f"{label}：{error}")
 
-        raise ValueError("；".join(errors) or "115 未返回文件直链")
+        raise ValueError("；".join(dict.fromkeys(errors)) or "115 未返回文件直链")
 
     # -----------------------------------------------------------------------
     # 私有方法
@@ -440,20 +572,16 @@ class Pan115TransferClient:
             },
         )
         raw = await _read_json_response(response, "115 app downurl")
-        if (
-            not response.is_success
-            or raw.get("state") is False
-            or (raw.get("errno") is not None and raw.get("errno") != 0)
-        ):
-            errno = raw.get("errno")
-            message = raw.get("error") or raw.get("message") or f"115 app downurl {response.status_code}"
-            if errno is not None and str(errno) != "0":
-                message = f"[errno {errno}] {message}"
-            raise ValueError(message)
+        if not response.is_success or raw.get("state") is False or not _errno_ok(raw.get("errno")):
+            raise ValueError(_pan115_error_message(raw, response.status_code, "115 app downurl"))
 
         data = raw.get("data")
         if isinstance(data, str):
-            data = json.loads(pan115_rsa_decrypt(data))
+            try:
+                data = json.loads(pan115_rsa_decrypt(data))
+            except Exception as error:
+                logger.warning("115 app downurl RSA 解密失败", extra={"error": str(error)})
+                raise ValueError("115 app downurl 响应解密失败（协议错误）") from error
         return _extract_download_url(data)
 
     async def _fetch_chrome_download_url(
@@ -497,18 +625,23 @@ class Pan115TransferClient:
                 last_error = error
                 if attempt >= PAN115_SHARE_LIST_MAX_ATTEMPTS or not _is_transient_share_list_error(error):
                     raise
-                await asyncio.sleep(PAN115_SHARE_LIST_RETRY_BASE_MS * attempt / 1000)
+                backoff_ms = PAN115_SHARE_LIST_RETRY_BASE_MS * attempt
+                await asyncio.sleep((backoff_ms + random.uniform(0, backoff_ms * 0.3)) / 1000)
                 await self._throttle_share_list()
         raise last_error
 
     async def _throttle_share_list(self) -> None:
         if self._list_interval_ms <= 0:
             return
-        elapsed_ms = (time.monotonic() - self._last_list_at) * 1000
-        wait_ms = self._list_interval_ms - elapsed_ms
-        if wait_ms > 0:
-            await asyncio.sleep(wait_ms / 1000)
-        self._last_list_at = time.monotonic()
+        # 节流状态按 cookie 进程级共享并用 Lock 串行：多任务/多 client 实例
+        # 并发时各自算 elapsed 会同时放行，等于没节流
+        state = _throttle_state(self._cookie)
+        async with state["lock"]:
+            wait_ms = self._list_interval_ms - (time.monotonic() - state["last_at"]) * 1000
+            if wait_ms > 0:
+                await asyncio.sleep(wait_ms / 1000)
+            state["last_at"] = time.monotonic()
+            self._last_list_at = state["last_at"]
 
     async def _fetch_json(self, url: str, share_code: str, receive_code: str) -> Dict[str, Any]:
         response = await self._client.get(
@@ -521,16 +654,8 @@ class Pan115TransferClient:
             },
         )
         data = await _read_json_response(response, _pan115_api_label(url))
-        if (
-            not response.is_success
-            or data.get("state") is False
-            or (data.get("errno") is not None and data.get("errno") != 0)
-        ):
-            errno = data.get("errno")
-            message = data.get("error") or data.get("message") or f"115 API {response.status_code}"
-            if errno is not None and str(errno) != "0":
-                message = f"[errno {errno}] {message}"
-            raise ValueError(message)
+        if not response.is_success or data.get("state") is False or not _errno_ok(data.get("errno")):
+            raise ValueError(_pan115_error_message(data, response.status_code, _pan115_api_label(url)))
         return data
 
     async def _request_json(
@@ -562,56 +687,188 @@ class Pan115TransferClient:
 # ---------------------------------------------------------------------------
 # 辅助函数
 # ---------------------------------------------------------------------------
-async def _read_json_response(response: httpx.Response, label: str) -> Any:
+class Pan115WebpageError(ValueError):
+    """115 返回 HTML 风控/验证页：结构化标记为 transient，先重试/换端点，
+    不直接判 Cookie 失效。classify 优先认此标记，不依赖文案。"""
+
+    pan115_error_kind = "transient"
+
+
+async def _gather_children(coros: List[Awaitable[None]]) -> None:
+    """并发跑子目录遍历：任一失败立即取消其余，避免出错后仍在后台回调 on_file。"""
+    tasks = [asyncio.ensure_future(coro) for coro in coros]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+async def _read_json_response(response: httpx.Response, label: str) -> Dict[str, Any]:
     text = response.text
     trimmed = text.strip()
     if not trimmed:
         raise ValueError(f"{label} 返回空响应（HTTP {response.status_code}）")
     try:
-        return json.loads(trimmed)
+        payload = json.loads(trimmed)
     except json.JSONDecodeError:
         if re.match(r"<!doctype|<html", trimmed, re.IGNORECASE):
-            raise ValueError(
-                f"{label} 返回了网页页面（HTTP {response.status_code}），可能是 115 Cookie 失效、需要验证或接口临时风控"
+            # 文案不写「Cookie 失效」：自家文案会命中 expired 正则，把临时
+            # 风控误判成账号失效（P1）；结构化标记 + 风控网页关键词双保险
+            raise Pan115WebpageError(
+                f"{label} 返回了网页页面（风控网页，HTTP {response.status_code}），可能是接口临时风控或需要验证，请稍后重试"
             )
         raise ValueError(f"{label} 返回的不是 JSON（HTTP {response.status_code}）")
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"{label} 返回非对象 JSON（HTTP {response.status_code}，类型 {type(payload).__name__}）"
+        )
+    return payload
+
+
+def _errno_ok(value: Any) -> bool:
+    """errno 成功判定：115 有时把 errno 发成字符串 "0"，与整数 0 等价。"""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() in ("", "0")
+    try:
+        return int(value) == 0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _pan115_error_message(payload: Dict[str, Any], status_code: int, label: str) -> str:
+    """错误信息尽量带 errno 与 HTTP 码，便于分类与排查。"""
+    message = str(payload.get("error") or payload.get("message") or payload.get("msg") or "").strip()
+    if not message:
+        message = f"{label} 请求失败"
+    errno = payload.get("errno")
+    if errno is not None and not _errno_ok(errno):
+        message = f"[errno {errno}] {message}"
+    return f"{message}（HTTP {status_code}）"
 
 
 def _assert_pan115_ok(response: httpx.Response, payload: Dict[str, Any], label: str) -> None:
-    errno = payload.get("errno")
-    if response.is_success and payload.get("state") is not False and (errno is None or str(errno) == "0"):
+    if response.is_success and payload.get("state") is not False and _errno_ok(payload.get("errno")):
         return
-    message = payload.get("error") or payload.get("message") or f"{label} {response.status_code}"
-    if errno is not None and str(errno) != "0":
-        message = f"[errno {errno}] {message}"
-    raise ValueError(message)
+    raise ValueError(_pan115_error_message(payload, response.status_code, label))
+
+
+# 进程级节流状态：cookie 指纹 -> {"lock", "last_at", "loop_id"}。
+# Lock 绑定事件循环，循环变化（测试/重启）时重建，避免跨 loop 使用报错。
+_THROTTLE_STATES: Dict[str, Dict[str, Any]] = {}
+
+
+_MAX_TRACKED_ACCOUNTS = 256
+
+
+def _cookie_fingerprint(cookie: str) -> str:
+    return hashlib.sha1(str(cookie or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _prune_tracked(mapping: Dict[str, Any]) -> None:
+    """进程级按账号字典上限：超限淘汰最旧条目，防 cookie 轮换导致无界增长。"""
+    while len(mapping) > _MAX_TRACKED_ACCOUNTS:
+        mapping.pop(next(iter(mapping)), None)
+
+
+def pan115_throttle_state(cookie: str) -> Dict[str, Any]:
+    """共享节流状态（pan115.py 与本模块共用同一份）：同 cookie 跨模块
+    请求共用 last_at+Lock，速率不再翻倍。"""
+    fingerprint = _cookie_fingerprint(cookie)
+    loop_id = id(asyncio.get_running_loop())
+    state = _THROTTLE_STATES.get(fingerprint)
+    if state is None or state["loop_id"] != loop_id:
+        state = {"lock": asyncio.Lock(), "last_at": 0.0, "loop_id": loop_id}
+        _THROTTLE_STATES[fingerprint] = state
+        _prune_tracked(_THROTTLE_STATES)
+    return state
+
+
+_throttle_state = pan115_throttle_state
+
+# 账号健康/成功端点记忆：cookie 指纹 -> {label: {ok, fail, last_ok, updated}}
+_ENDPOINT_HEALTH: Dict[str, Dict[str, Dict[str, float]]] = {}
+
+
+def record_pan115_download_endpoint(cookie: str, label: str, ok: bool) -> None:
+    fingerprint = _cookie_fingerprint(cookie)
+    entry = _ENDPOINT_HEALTH.setdefault(fingerprint, {})
+    stat = entry.setdefault(label, {"ok": 0.0, "fail": 0.0, "last_ok": 0.0, "updated": 0.0})
+    now = time.monotonic()
+    if ok:
+        stat["ok"] += 1
+        stat["last_ok"] = now
+    else:
+        stat["fail"] += 1
+    stat["updated"] = now
+    # 衰减防历史包袱永久压制某端点
+    if stat["ok"] + stat["fail"] > 100:
+        stat["ok"] *= 0.5
+        stat["fail"] *= 0.5
+    _prune_tracked(_ENDPOINT_HEALTH)
+
+
+def order_pan115_download_endpoints(cookie: str, labels: List[str]) -> List[str]:
+    entry = _ENDPOINT_HEALTH.get(_cookie_fingerprint(cookie)) or {}
+    if not entry:
+        return list(labels)
+    default_rank = {label: index for index, label in enumerate(labels)}
+
+    def score(label: str) -> Any:
+        stat = entry.get(label) or {}
+        return (-(stat.get("ok", 0.0) - stat.get("fail", 0.0)), -stat.get("last_ok", 0.0), default_rank[label])
+
+    return sorted(labels, key=score)
+
+
+def pan115_account_health_score(cookie: str) -> float:
+    """账号健康分（-1..1，无记录为 0）：供上层排序/冷却参考，本模块不据此拦截。"""
+    entry = _ENDPOINT_HEALTH.get(_cookie_fingerprint(cookie)) or {}
+    ok = sum(stat.get("ok", 0.0) for stat in entry.values())
+    fail = sum(stat.get("fail", 0.0) for stat in entry.values())
+    if ok + fail <= 0:
+        return 0.0
+    return (ok - fail) / (ok + fail)
 
 
 # 115 账号（Cookie）失效的典型特征：未登录错误码 990001、"需要登录"类文案
 _PAN115_EXPIRED_ERROR_RE = re.compile(
-    r"\[errno\s*990001?\]|需要登录|请重新登录|未登录|登录已失效|登录失效|登录状态失效|账号未登录|请登录",
+    r"\[errno\s*990001?\]|需要登录|请重新登录|未登录|登录已失效|登录失效|登录状态失效|账号未登录|请登录"
+    r"|\bHTTP\s*401\b|cookie\s*(?:已)?失效",
     re.IGNORECASE,
 )
-# 瞬时错误：限流/风控网页/超时，可重试；网页页面也可能是临时风控，先重试再换号
+# 瞬时错误：限流/风控网页/超时/404（直链过期常见），可重试；网页页面也可能是
+# 临时风控，先重试再换号。英文词与数字码都加词边界，避免 "rate" 命中
+# "separate"、"429" 命中 errno/文件 ID 中的子串等误判。
 _PAN115_TRANSIENT_ERROR_RE = re.compile(
-    r"操作频繁|请稍后|频繁|too many|rate|429|错误页|返回了网页页面|ReadTimeout|timed? ?out|timeout",
+    r"操作频繁|请稍后|频繁|too\s+many|\brate[-\s]?limit\w*|\b429\b|\b404\b|错误页|返回了网页页面"
+    r"|局域网直链|直链预检[^。；]*\b(?:403|404|429)\b|\bHTTP\s*(?:403|404|429|5\d\d)\b"
+    r"|\btimed?\s*out\b|\btimeout\b|\b\w*timeout\w*\b|连接(?:超时|失败|被重置|重置)|网络(?:异常|超时|错误)",
     re.IGNORECASE,
 )
-# 网页页面（登录页/验证页）：对该账号应冷却停用，换其他账号
-_PAN115_PAGE_ERROR_RE = re.compile(r"返回了网页页面|需要验证|登录页", re.IGNORECASE)
+# 限流子集：换端点/换接口只会加重限流，应立即短路而不是三端点全试
+_PAN115_RATE_LIMIT_ERROR_RE = re.compile(
+    r"操作频繁|请稍后|频繁|too\s+many|\brate[-\s]?limit\w*|\b429\b",
+    re.IGNORECASE,
+)
 # 分享本身已失效（取消/不存在/过期）：换号、冷却账号都无意义，与账号健康无关；
 # 例如 [errno 4100010] 分享已取消，可能混在多接口拼接的复合报错里
 _PAN115_SHARE_GONE_ERROR_RE = re.compile(
-    r"\[errno\s*4100010\]|分享已取消|分享已被取消|分享不存在|分享已过期",
+    r"\[errno\s*4100010\]|分享已取消|分享已被取消|分享不存在|分享已过期|分享已失效",
     re.IGNORECASE,
 )
 
 
+def is_pan115_rate_limited_error(error: Exception) -> bool:
+    return bool(_PAN115_RATE_LIMIT_ERROR_RE.search(str(error)))
+
+
 def _is_transient_share_list_error(error: Exception) -> bool:
-    message = str(error)
-    if _PAN115_EXPIRED_ERROR_RE.search(message):
-        return False
-    return bool(_PAN115_TRANSIENT_ERROR_RE.search(message))
+    return classify_pan115_account_error(error) == "transient"
 
 
 def classify_pan115_account_error(error: Exception) -> str:
@@ -620,8 +877,20 @@ def classify_pan115_account_error(error: Exception) -> str:
     if _PAN115_SHARE_GONE_ERROR_RE.search(message):
         # 分享取消/不存在时复合报错里可能同时出现"返回了网页页面"，须先判分享失效，避免误冷却账号
         return "share_gone"
-    if _PAN115_EXPIRED_ERROR_RE.search(message) or _PAN115_PAGE_ERROR_RE.search(message):
+    # 结构化标记优先于文案正则：自家风控网页错误绝不能被文案里的词误判 expired
+    kind = getattr(error, "pan115_error_kind", "")
+    if kind in ("transient", "expired", "share_gone"):
+        return str(kind)
+    # 风控网页（HTML 页）先于 expired：旧文案含「Cookie 失效」曾把临时风控
+    # 误判账号失效、transient 重试永远轮不到（P1）；复合报错被 str() 拼接后
+    # 结构化标记丢失，靠关键词兜底
+    if "风控网页" in message or "返回了网页页面" in message:
+        return "transient"
+    if _PAN115_EXPIRED_ERROR_RE.search(message):
         return "expired"
+    # 网络层异常按类型判 transient，不依赖文案（httpx 超时/连接错误文案不稳定）
+    if isinstance(error, (httpx.TransportError, asyncio.TimeoutError, TimeoutError, ConnectionError)):
+        return "transient"
     if _PAN115_TRANSIENT_ERROR_RE.search(message):
         return "transient"
     return "other"
@@ -751,33 +1020,53 @@ def _file_suffix(name: str) -> str:
 
 def _int_value(value: Any, fallback: int = 0) -> int:
     try:
-        return int(float(str(value).strip()))
+        number = float(str(value).strip())
     except (TypeError, ValueError):
         return fallback
+    # inf/nan/超大数：int(inf) 抛 OverflowError 曾直接崩调用方
+    if not math.isfinite(number) or abs(number) > 9.3e18:
+        return fallback
+    return int(number)
 
 
-def _find_http_url(value: Any, depth: int) -> str:
-    if depth > 6 or value is None:
-        return ""
-    if isinstance(value, str):
-        trimmed = value.strip()
-        return trimmed if re.match(r"^https?://", trimmed, re.IGNORECASE) else ""
-    if isinstance(value, list):
-        for item in value:
-            found = _find_http_url(item, depth + 1)
-            if found:
-                return found
-        return ""
-    if isinstance(value, dict):
-        for key in ("url", "download_url", "downloadUrl", "file_url", "fileUrl"):
-            found = _find_http_url(value.get(key), depth + 1)
-            if found:
-                return found
-        for nested in value.values():
-            found = _find_http_url(nested, depth + 1)
-            if found:
-                return found
-    return ""
+# 直链只接受明确字段，避免把响应里任意 URL（分享页/头像/跳转链接）误当直链；
+# download_url 类字段优先于通用 url（url 常是分享页/预览页）
+_DOWNLOAD_URL_KEYS = ("download_url", "downloadUrl", "downurl", "down_url", "file_url", "fileUrl", "url")
+
+
+def _find_http_url(value: Any, depth: int = 0, _allow_str: bool = True) -> str:
+    # 全树收集候选按字段优先级选最优，而不是先到先得：顶层 url 不能压过
+    # 嵌套的 download_url
+    best: List[Any] = [len(_DOWNLOAD_URL_KEYS) + 1, ""]
+    stack: List[Any] = [(value, depth, _allow_str)]
+    visited = 0
+    while stack and visited < 500:
+        current, current_depth, allow_str = stack.pop()
+        visited += 1
+        if current is None or current_depth > 6:
+            continue
+        if isinstance(current, str):
+            trimmed = current.strip()
+            if allow_str and re.match(r"^https?://", trimmed, re.IGNORECASE):
+                rank = len(_DOWNLOAD_URL_KEYS)  # 裸字符串直链优先级低于明确字段
+                if rank < best[0]:
+                    best = [rank, trimmed]
+            continue
+        if isinstance(current, list):
+            for item in reversed(current):
+                stack.append((item, current_depth + 1, True))
+            continue
+        if isinstance(current, dict):
+            for rank, key in enumerate(_DOWNLOAD_URL_KEYS):
+                candidate = current.get(key)
+                if isinstance(candidate, str) and re.match(r"^https?://", candidate.strip(), re.IGNORECASE):
+                    if rank < best[0]:
+                        best = [rank, candidate.strip()]
+                    break
+            for nested in reversed(list(current.values())):
+                if isinstance(nested, (dict, list)):
+                    stack.append((nested, current_depth + 1, False))
+    return str(best[1])
 
 
 def _is_private_download_url(value: str) -> bool:
@@ -785,15 +1074,37 @@ def _is_private_download_url(value: str) -> bool:
         url = urlparse(value)
         if url.scheme not in ("http", "https"):
             return True
-        host = (url.hostname or "").lower()
-        return (
-            host == "localhost"
-            or host == "127.0.0.1"
-            or host == "::1"
-            or bool(re.match(r"^10\.", host))
-            or bool(re.match(r"^192\.168\.", host))
-            or bool(re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", host))
-            or bool(re.match(r"^169\.254\.", host))
+        host = (url.hostname or "").strip().lower().rstrip(".")
+        if url.username or url.password:
+            return True  # 直链不应带凭据，防 user@host 混淆
+        if (
+            not host
+            or host == "localhost"
+            or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp", ".home"))
+            or "%" in host
+            or "_" in host
+        ):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            # 数字/十六进制形式的 IP 字面量（2130706433、0x7f000001、0177.0.0.1）
+            # 不是合法域名，115 CDN 不会这样下发，一律按私网拒绝
+            if re.fullmatch(r"[0-9.]+", host) or re.fullmatch(r"0x[0-9a-f]+", host):
+                return True
+            # 无点单标签主机名只可能在内网解析
+            return "." not in host
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return bool(
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+            or not ip.is_global  # CGNAT 100.64/10 等非全局地址
         )
     except Exception:
         return True
