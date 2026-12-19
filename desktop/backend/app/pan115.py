@@ -459,7 +459,7 @@ class Pan115Client:
                 if classify_pan115_account_error(error) in ("expired", "share_gone", "file_gone") or is_pan115_rate_limited_error(error):
                     raise
                 record_pan115_download_endpoint(self.cookie, label, False)
-                errors.append(f"{label}：{error}")
+                errors.append(f"{label}：{error or type(error).__name__}")
         raise Pan115Error("；".join(dict.fromkeys(errors)) or "115 未返回文件直链")
 
     async def add_offline_urls(self, urls: List[str], target_dir_id: str) -> str:
@@ -873,7 +873,7 @@ class Pan115Client:
             try:
                 payload = await self.request_json(url, label)
             except Pan115Error as error:
-                errors.append(f"{label}：{error}")
+                errors.append(f"{label}：{error or type(error).__name__}")
                 continue
             data = as_record(payload.get("data"))
             if isinstance(payload.get("data"), list) and payload["data"]:

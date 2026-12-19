@@ -550,7 +550,7 @@ class Pan115TransferClient:
                 if classify_pan115_account_error(error) in ("expired", "share_gone", "file_gone") or is_pan115_rate_limited_error(error):
                     raise
                 record_pan115_download_endpoint(self._cookie, label, False)
-                errors.append(f"{label}：{error}")
+                errors.append(f"{label}：{error or type(error).__name__}")
 
         raise ValueError("；".join(dict.fromkeys(errors)) or "115 未返回文件直链")
 
@@ -846,6 +846,9 @@ _PAN115_EXPIRED_ERROR_RE = re.compile(
 # "separate"、"429" 命中 errno/文件 ID 中的子串等误判。
 _PAN115_TRANSIENT_ERROR_RE = re.compile(
     r"操作频繁|请稍后|频繁|too\s+many|\brate[-\s]?limit\w*|\b429\b|\b404\b|错误页|返回了网页页面"
+    # web 端点偶发 50029「版本过低」只说明该端点不可用，app/chrome 端点
+    # 或换号重试仍可成功，按 transient 处理而非直接判文件失败
+    r"|\[errno\s*50029\]|版本过低"
     r"|局域网直链|直链预检[^。；]*\b(?:403|404|429)\b|\bHTTP\s*(?:403|404|429|5\d\d)\b"
     r"|\btimed?\s*out\b|\btimeout\b|\b\w*timeout\w*\b|连接(?:超时|失败|被重置|重置)|网络(?:异常|超时|错误)",
     re.IGNORECASE,

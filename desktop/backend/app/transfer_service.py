@@ -1783,10 +1783,14 @@ class TransferService:
                     str(file.get("id") or ""),
                 )
 
-            return await asyncio.wait_for(
-                self._enqueue_pan115_download(_fetch, account=account),
-                timeout=PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS / 1000,
-            )
+            # 单次超时只算真正取直链的时间，不含令牌桶排队等待：
+            # 同账号串行时排队可达数十秒，算进去会把排队中的文件误杀
+            async def _timed_fetch() -> str:
+                return await asyncio.wait_for(
+                    _fetch(), timeout=PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS / 1000
+                )
+
+            return await self._enqueue_pan115_download(_timed_fetch, account=account)
 
         async def _attempt(
             client: Pan115TransferClient, account: Optional[Dict[str, str]]
@@ -1812,7 +1816,7 @@ class TransferService:
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    last_error = str(error)
+                    last_error = str(error) or type(error).__name__
                     # 重试口径与账号分类统一：只有 transient（限流/风控/网络超时/
                     # 直链预检 403/404 等）同账号重试；expired/share_gone/永久
                     # 错误立即失败，交给外层换号或终止

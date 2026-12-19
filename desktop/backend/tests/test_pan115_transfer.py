@@ -23,6 +23,8 @@ class ClassifyPan115AccountErrorTests(unittest.TestCase):
             "操作频繁",
             "115 API 429",
             "too many requests",
+            # web 端点 50029 只说明该端点不可用，复合报错须可重试/换号
+            "app：TimeoutError；chrome：TimeoutError；web：[errno 50029] 当前版本过低，请升级到最新版本下载。（HTTP 200）",
         ]
         for message in cases:
             self.assertEqual(classify_pan115_account_error(ValueError(message)), "transient", message)

@@ -54,7 +54,8 @@ OFFLINE_RESUBMIT_BACKOFF_MS = [15_000, 30_000, 60_000]
 # 取 115 直链的超时：此时还没建 123 离线任务，超时判失败是安全的
 #（建离线任务本身不设超时取消——请求可能已在 123 侧生效，取消只会
 # 让 taskId 丢失、恢复时重复提交；阻塞问题由 fill 派发化解决）
-TRANSFER_SOURCE_URL_TIMEOUT_MS = 90_000
+# 取直链总上限：5 次尝试×30 秒 + 退避 + 令牌桶排队，90 秒只够约 2 次尝试
+TRANSFER_SOURCE_URL_TIMEOUT_MS = 600_000
 # 排队等全局名额的上限默认值（可被配置 offlinePendingTimeoutMs 覆盖）：
 # 超限判失败（从未提交到 123，重跑安全），避免名额被占时无限挂起
 OFFLINE_PENDING_TIMEOUT_MS = 2 * 60 * 60 * 1000
