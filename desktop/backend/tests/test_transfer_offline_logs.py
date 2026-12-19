@@ -27,6 +27,9 @@ class _FakeDirCache:
     def invalidate_dir(self, dir_id):
         return None
 
+    def listing_all(self, dir_id):
+        return []
+
 
 class _FakeService:
     def __init__(self) -> None:
@@ -46,12 +49,18 @@ class _FakePipeline:
         self.service = _FakeService()
         self.target_root_id = "0"
 
-    async def recover_offline_file(self, file, target_dir_id, target_root_id, before_ids):
+    async def recover_offline_file(self, file, target_dir_id, target_root_id, before_ids, **kwargs):
+        return None
+
+    def _pending_timeout_ms(self):
+        return float(self.config.get("offlinePendingTimeoutMs") or 2 * 60 * 60 * 1000)
+
+    def _release_claims_for(self, file):
         return None
 
 
 class _QuietManager(OfflineDownloadManager):
-    async def _find_suspicious_artifact(self, item):
+    async def _find_suspicious_artifact(self, item, listing=None):
         return None
 
 
@@ -66,18 +75,21 @@ class OfflineWaitLoggingTest(unittest.IsolatedAsyncioTestCase):
 
         logs: list = []
 
-        async def fake_delay(ms):
-            # 直接跳出等待循环：一轮就够验证"没有心跳日志"
-            raise _StopLoop()
-
         def record(task, level, message):
             logs.append(message)
 
-        with patch.object(tp, "_delay", fake_delay), patch.object(
+        async def save_then_cancel(task):
+            # 一轮静默存档后模拟任务被删除，跳出等待循环
+            pipeline.service.saved += 1
+            return False
+
+        pipeline.service._save_transfer_task = save_then_cancel
+        pipeline._created_file_ids = set()
+        with patch.object(
             tp, "_offline_wait_deadline_ms", lambda total: 10**9
         ), patch.object(tp, "_add_task_log", record):
-            with self.assertRaises(_StopLoop):
-                await manager.wait_all()
+            with self.assertRaises(tp.TaskCancelled):
+                await asyncio.wait_for(manager.wait_all(), timeout=5)
 
         self.assertEqual(logs, [], "等待阶段不应再打印任何日志，成功/失败之外的一律去掉")
         # 静默存档还在：任务被删除/取消时 wait_all 仍能及时抛出 TaskCancelled
@@ -100,31 +112,27 @@ class OfflineFillNeverBlocksTest(unittest.IsolatedAsyncioTestCase):
     23 个排队文件不前进，只能重启）。"""
 
     async def test_fill_returns_without_submitting_when_slot_pool_full(self):
+        # 新行为（派发化+后移抢名额）：fill 只把排队文件派发到后台提交任务后
+        # 立即返回，抢全局名额在后台任务里轮询等待，不阻塞等待循环。
         pipeline = _FakePipeline()
-
-        class _FullService(_FakeService):
-            def __init__(self) -> None:
-                super().__init__()
-                self.acquire_calls = 0
-
-            async def try_acquire_offline_slot(self):
-                self.acquire_calls += 1
-                return False
-
-        service = _FullService()
-        pipeline.service = service
         manager = _QuietManager(pipeline, max_inflight=5)
+        started = []
+
+        async def fake_submit(item):
+            started.append(item)
+            await asyncio.sleep(3600)  # 模拟后台等名额/取直链，fill 不应被堵住
+
+        manager.submit = fake_submit
         manager.queue(tp.OfflineItem({"name": "a.mkv", "size": 10, "targetDirId": "123", "method": "offline"}, "123", "0"))
         manager.queue(tp.OfflineItem({"name": "b.mkv", "size": 10, "targetDirId": "123", "method": "offline"}, "123", "0"))
 
         await asyncio.wait_for(manager.fill(), timeout=1)
+        await asyncio.sleep(0)
 
-        self.assertEqual(len(manager.pending), 2, "抢不到名额时文件应留在排队里")
-        self.assertEqual(len(manager.items), 2)
-        self.assertFalse(manager.items[0].submitted, "没抢到名额绝不能提交")
+        self.assertEqual(len(started), 2, "fill 应派发后台提交任务")
+        self.assertFalse(manager.items[0].submitted, "后台未抢到名额前不能算已提交")
         self.assertFalse(manager.items[0].slot_held)
-        self.assertEqual(service.acquire_calls, 1, "试一次就收手，不空转")
-
+        await manager.cancel_submit_tasks()
 
 class OfflineSlotBookkeepingTest(unittest.IsolatedAsyncioTestCase):
     """全局离线名额的簿记：到终态（完成/失败）或任务退出时要归还，没占名额不能多还。"""

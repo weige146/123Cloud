@@ -171,6 +171,44 @@ movie_library_db.init(store.db_file)
 pan123 = Pan123Client()
 transfer_service = TransferService(store)
 logger = logging.getLogger(__name__)
+
+
+def _apply_env_submission_config() -> None:
+    """Seed submission credentials from the environment (Docker deployment).
+
+    Lets a container be configured entirely from its ``.env`` file instead of
+    the settings UI. Values already stored in the database are only replaced
+    when the matching environment variable is set, so removing a variable
+    from ``.env`` never wipes configuration saved through the UI.
+    """
+    updates: Dict[str, Any] = {}
+    bot_token = (os.environ.get("CLOUD123_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if bot_token:
+        updates["botToken"] = bot_token
+    tmdb_token = (os.environ.get("CLOUD123_TMDB_TOKEN") or os.environ.get("TMDB_TOKEN") or "").strip()
+    if tmdb_token:
+        updates["tmdbToken"] = tmdb_token
+    admin_ids_raw = (
+        os.environ.get("CLOUD123_TELEGRAM_ADMIN_IDS")
+        or os.environ.get("TELEGRAM_ADMIN_IDS")
+        or ""
+    ).strip()
+    if admin_ids_raw:
+        admin_ids = positive_user_ids(re.split(r"[\s,;]+", admin_ids_raw))
+        if admin_ids:
+            updates["telegramAdminUserIds"] = admin_ids
+            updates["channelOwnerUserIds"] = admin_ids
+            updates["allowedUserIds"] = admin_ids
+    if not updates:
+        return
+    current = store.read_submission_config()
+    if all(current.get(key) == value for key, value in updates.items()):
+        return
+    store.write_submission_config(updates)
+    logger.info("已从环境变量载入投稿配置：%s", ", ".join(sorted(updates)))
+
+
+_apply_env_submission_config()
 pan115_recycle_cleanup_task: Optional[asyncio.Task[None]] = None
 telegram_callback_polling_task: Optional[asyncio.Task[None]] = None
 library_enrich_task: Optional[asyncio.Task[None]] = None

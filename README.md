@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/weige146/123Cloud/actions/workflows/ci.yml/badge.svg)](https://github.com/weige146/123Cloud/actions/workflows/ci.yml)
 
-123Cloud 是一个跑在自己电脑上的**网盘资源投稿 / 搬运工具箱**（Windows / macOS 桌面应用，Electron 壳 + Python 后端 + 液态玻璃 UI）。它把「115 网盘 → 123 云盘」的搬运、资源投稿的整理与频道发布、123 云盘网页端的增强操作收进一个客户端。
+123Cloud 是一个自托管的**网盘资源投稿 / 搬运工具箱**（Docker 部署，Python 后端 + Vue 管理后台）。它把「115 网盘 → 123 云盘」的搬运、资源投稿的整理与频道发布、123 云盘网页端的增强操作收进一个服务。
 
 ## 它能干什么
 
@@ -34,16 +34,14 @@
 > [!WARNING]
 > 应用会保存网盘登录态、Cookie、Telegram Session 和 API 凭据。后端只监听本机 `127.0.0.1`，请勿将端口暴露到公网。
 
-## 下载安装
+## Docker 部署
 
-正式版发布在 GitHub Releases：**[github.com/weige146/123Cloud/releases/latest](https://github.com/weige146/123Cloud/releases/latest)**（无需登录 GitHub 即可下载）：
+```bash
+cp .env.example .env  # 编辑填入机器人 Token 等
+docker compose up -d --build
+```
 
-| 平台 | 文件 | 说明 |
-| --- | --- | --- |
-| macOS (Apple Silicon) | `123Cloud-<版本>-macOS-arm64.dmg` | ad-hoc 签名，首次打开右键 →「打开」→「打开」 |
-| Windows x64 | `123Cloud-<版本>-Windows-x64.exe` | 未签名，SmartScreen 弹窗点「仍要运行」 |
-
-每个 Release 附带自动生成的更新日志。客户端内置自动更新（1.4.5 起）：新版本发布后自动在「设置 → 软件更新」提示并后台下载，点「重启并安装」完成升级，配置与数据不受影响；列表里的 macOS `.zip` 是自动更新专用产物，手动安装下载 `.dmg` / `.exe` 即可。更早版本提示「请到发布页下载」属预期，手动装一次新版本即可。
+管理后台默认只绑定本机回环：<http://127.0.0.1:8321/admin>。详细说明见 [DOCKER.md](DOCKER.md)。
 
 ## 配套油猴脚本与 TMDB 编辑 skill
 
@@ -54,13 +52,12 @@
 
 ```text
 123Cloud/
-├── desktop/          # 客户端项目（自包含）
+├── Dockerfile / docker-compose.yml  # Docker 部署（唯一运行方式）
+├── desktop/          # 目录名沿用历史
 │   ├── backend/      # FastAPI 后端（投稿分流、115 搬运/助手/Cookie、影库、会话持久化）
-│   ├── web/          # Vue 3 液态玻璃前端
-│   ├── electron/     # Electron 主进程 / 侧车管理 / 开发编排
-│   └── build/        # 应用图标（含 logo 源图与生成脚本）
+│   └── web/          # Vue 3 液态玻璃前端
 ├── 123-helper/       # 123 助手油猴脚本：123 云盘网页端增强（搜索/重命名/整理/秒传/投稿）
 └── tmdb-editor-skill/ # TMDB 编辑助手 ZCode skill（取数/录入/图片/中文化）
 ```
 
-开发与发版约束见 [AGENTS.md](AGENTS.md)，客户端构建细节见 [desktop/README.md](desktop/README.md)。
+开发约束见 [AGENTS.md](AGENTS.md)，部署细节见 [DOCKER.md](DOCKER.md)。

@@ -1,0 +1,15 @@
+.git
+.github
+123-helper
+tmdb-editor-skill
+data
+.env
+.env.*
+!.env.example
+**/node_modules
+**/dist
+**/__pycache__
+**/*.pyc
+desktop/backend/tests
+desktop/backend/.venv
+*.md

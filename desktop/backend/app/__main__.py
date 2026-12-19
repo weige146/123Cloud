@@ -1,10 +1,12 @@
-"""Desktop / sidecar entry point: run the FastAPI gateway programmatically.
+"""Server entry point: run the FastAPI gateway programmatically.
 
-Used both by PyInstaller (frozen sidecar) and by `python -m app` during
-development.  The Electron shell injects:
+Used by the Docker image (``python -m app``) and during development.
+Configuration comes from the environment:
 
-- ``CLOUD123_PORT``  — free port chosen by the shell (default 8000)
-- ``DATA_DIR``       — per-user application data directory (default <repo>/data)
+- ``CLOUD123_HOST``  — bind address (default 127.0.0.1; Docker sets 0.0.0.0
+  inside the container and compose publishes it on 127.0.0.1 only)
+- ``CLOUD123_PORT``  — listen port (default 8000)
+- ``DATA_DIR``       — persistent data directory (default <repo>/data)
 """
 
 from __future__ import annotations

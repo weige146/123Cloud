@@ -1,0 +1,21 @@
+services:
+  123cloud:
+    build: .
+    image: 123cloud:latest
+    container_name: 123cloud
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      DATA_DIR: /data
+      CLOUD123_HOST: 0.0.0.0
+      CLOUD123_PORT: "8000"
+    ports:
+      # Private by default: the admin UI/API has no login of its own, so it is
+      # published on loopback only. Reach it via SSH tunnel / Tailscale /
+      # a reverse proxy with authentication — do not expose it to the public
+      # internet as-is.
+      - "127.0.0.1:${CLOUD123_BIND_PORT:-8321}:8000"
+    volumes:
+      - ./data:/data

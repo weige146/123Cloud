@@ -3,7 +3,6 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useGlobalState } from "@/composables/useGlobalState";
 import { useResponsive } from "@/composables/useResponsive";
-import { useUpdater } from "@/composables/useUpdater";
 import { setTheme } from "@/composables/useTheme";
 import { displayName, formatBytes, normalizeAvatarUrl } from "@/utils/format";
 import LiquidBackdrop from "@/components/LiquidBackdrop.vue";
@@ -22,19 +21,6 @@ const route = useRoute();
 const router = useRouter();
 const { state, loadStatus, setToast, confirmation, resolveConfirmation } = useGlobalState();
 const { isMobile } = useResponsive();
-const updater = useUpdater();
-
-// 新版本下载完成后全局提示一次；安装入口在设置页「软件更新」
-watch(
-  () => updater.state.status,
-  (status) => {
-    if (status === "downloaded") {
-      const version = updater.state.info?.version || "";
-      setToast(`新版本 ${version} 已下载，可在「设置 → 软件更新」里重启安装`, "success");
-    }
-  },
-);
-
 const isDesktop = Boolean((window as unknown as { cloud123?: { isDesktop?: boolean } }).cloud123?.isDesktop);
 const moreOpen = ref(false);
 

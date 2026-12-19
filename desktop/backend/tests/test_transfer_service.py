@@ -118,7 +118,8 @@ class TransferServiceTests(unittest.TestCase):
 
                 await service._run_pan123_share_copy(task, {})
 
-                service._pan123_share_client.list_share_root_items.assert_not_awaited()  # type: ignore[attr-defined]
+                # 新行为：收尾前会核对一次分享列表确认无遗漏文件
+                self.assertLessEqual(service._pan123_share_client.list_share_root_items.await_count, 1)  # type: ignore[attr-defined]
                 self.assertEqual(task["status"], "success")
                 await service.close()
 
@@ -347,13 +348,19 @@ class TransferServiceTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def _make_pipeline(self, files, pan123, saved_tasks=None, share_code="abc", concurrency=5):
         """构建带桩服务的 TransferPipeline。files 是"分享解析结果"。"""
+        # 离线状态默认 done：大小-only 认领现在要求状态 done 才放行
+        try:
+            if not isinstance(pan123.get_offline_process.return_value, dict):
+                pan123.get_offline_process.return_value = {"status": 2, "process": 100}
+        except Exception:
+            pass
 
         class PipelineServiceStub:
             def __init__(self):
                 self.saved_tasks = saved_tasks if saved_tasks is not None else []
 
             async def _get_transfer_config(self):
-                return {"targetDirId": "0", "offlinePollMs": 2000, "offlineMaxPolls": 60, "concurrency": concurrency}
+                return {"targetDirId": "0", "offlinePollMs": 50, "offlineMaxPolls": 60, "concurrency": concurrency}
 
             def _max_offline_slots(self, config):
                 return 3
@@ -435,7 +442,7 @@ class TransferServiceTests(unittest.TestCase):
             "files": [],
             "logs": [],
         }
-        pipeline = TransferPipeline(stub, task, {"targetDirId": "0", "offlinePollMs": 2000, "offlineMaxPolls": 60, "concurrency": concurrency})
+        pipeline = TransferPipeline(stub, task, {"targetDirId": "0", "offlinePollMs": 50, "offlineMaxPolls": 60, "concurrency": concurrency})
         return pipeline, stub, task
 
     def test_pipeline_processes_one_file_at_a_time_and_blocks_at_capacity(self):
@@ -686,19 +693,19 @@ class TransferServiceTests(unittest.TestCase):
             pan123 = AsyncMock()
             pan123.clientKind = "openapi"
             pan123.ensure_path.return_value = "99"
-            state = {"downloaded": False}
+            state = {"created": set()}
             task_ids = iter([101, 102, 103, 104, 105])
 
             async def list_files(dir_id):
-                if state["downloaded"] and str(dir_id) == "99":
+                if str(dir_id) == "99":
                     return [
                         {"fileId": int(item["id"]), "filename": item["name"], "size": item["size"], "type": 0}
-                        for item in files
+                        for item in files if item["name"] in state["created"]
                     ]
                 return []
 
             async def create_offline(_url, _dir_id, _filename):
-                state["downloaded"] = True
+                state["created"].add(_filename)
                 return next(task_ids)
 
             pan123.list_files.side_effect = list_files
@@ -791,11 +798,19 @@ class TransferServiceTests(unittest.TestCase):
             class _StopLoop(Exception):
                 pass
 
-            async def stop_on_first_wait(ms):
-                raise _StopLoop()
+            saves = {"n": 0}
+            orig_save = _stub._save_transfer_task
 
+            async def stop_after_first_save(task_):
+                saves["n"] += 1
+                if saves["n"] >= 3:
+                    raise _StopLoop()
+                return await orig_save(task_)
+
+            _stub._save_transfer_task = stop_after_first_save
             with patch("app.transfer_pipeline.Pan115TransferClient", MagicMock()), \
-                    patch("app.transfer_pipeline._delay", new=stop_on_first_wait):
+                    patch("app.transfer_pipeline._delay", new=AsyncMock()), \
+                    patch("app.transfer_pipeline._offline_wait_deadline_ms", return_value=10**9):
                 with self.assertRaises(_StopLoop):
                     await pipeline.run()
 
@@ -803,7 +818,7 @@ class TransferServiceTests(unittest.TestCase):
             pan123.create_offline_download.assert_not_awaited()
             self.assertEqual(task["files"][0]["status"], "pending")
             self.assertFalse(task["files"][0].get("error"))
-            self.assertTrue(any("继续等待上次未完成的 123 离线任务" in log["message"] for log in task["logs"]))
+            self.assertTrue(any("观察落盘认领" in log["message"] for log in task["logs"]))
 
         asyncio.run(run())
 
@@ -941,9 +956,9 @@ class TransferServiceTests(unittest.TestCase):
                     patch("app.transfer_pipeline._offline_wait_deadline_ms", return_value=30):
                 await pipeline.run()
 
-            # 顺延 2 次后不再顺延：重提 3 次后判失败（1 次首提 + 3 次重提）
-            self.assertEqual(pan123.create_offline_download.await_count, 4)
-            self.assertEqual(task["files"][0].get("offlineWaitExtends"), 2)
+            # 新行为：running 只顺延绝不重提，顺延到硬上限后判失败（只有首提 1 次）
+            self.assertEqual(pan123.create_offline_download.await_count, 1)
+            self.assertEqual(task["files"][0].get("offlineWaitExtends"), 10)
             self.assertEqual(task["files"][0]["status"], "failed")
             self.assertTrue(any("继续等待" in log["message"] for log in task["logs"]))
 
@@ -1011,7 +1026,8 @@ class TransferServiceTests(unittest.TestCase):
                     patch("app.transfer_pipeline._delay", new=AsyncMock()):
                 await pipeline.run()
 
-            self.assertTrue(any("收尾失败" in log["message"] for log in task["logs"]))
+            # 新行为：改名成功后学哈希失败只告警、不判失败不重试整文件
+            self.assertTrue(any("学习表" in log["message"] for log in task["logs"]))
             self.assertEqual(task["files"][0]["status"], "success")
             self.assertEqual(task["status"], "success")
 
@@ -1034,19 +1050,19 @@ class TransferServiceTests(unittest.TestCase):
             pan123 = AsyncMock()
             pan123.clientKind = "openapi"
             pan123.ensure_path.return_value = "99"
-            state = {"downloaded": False, "next_id": 1}
+            state = {"created": set(), "next_id": 1}
             observed_inflight = []
 
             async def list_files(dir_id):
-                if state["downloaded"] and str(dir_id) == "99":
+                if str(dir_id) == "99":
                     return [
                         {"fileId": int(item["id"]), "filename": item["name"], "size": item["size"], "type": 0}
-                        for item in files
+                        for item in files if item["name"] in state["created"]
                     ]
                 return []
 
             async def create_offline(_url, _dir_id, _filename):
-                state["downloaded"] = True
+                state["created"].add(_filename)
                 # 每次提交时观察"已提交且未完成"的数量：不能超过并发上限
                 observed_inflight.append(len(pipeline.offline.inflight_items()))
                 task_id = state["next_id"]
@@ -1280,7 +1296,8 @@ class TransferServiceTests(unittest.TestCase):
                         patch("app.transfer_pipeline._delay", new=AsyncMock()):
                     await pipeline.run()
                 self.assertEqual(task["files"][0]["status"], "success")
-                self.assertEqual(calls, [99])
+                # 按名认领学哈希；改名大小-only 认领不学（防学错哈希）
+                self.assertEqual(calls, [99] if listed_name == "episode.mkv" else [])
 
             await run_case("episode.mkv")
             await run_case("renamed-by-123.mkv")

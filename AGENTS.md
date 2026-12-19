@@ -1,30 +1,10 @@
 # AGENTS.md — 项目约束（AI 助手与维护者必读）
 
-## 工作流铁律：先本地打包，测试确认后再提交
+## 工作流（Docker 版）
 
-1. **任何代码改动完成后，先在本地跑测试并打包出可安装的 DMG / 安装包**，把产物路径交给维护者实测。
-2. **维护者实测确认没问题之前，禁止 `git commit`、`git push`、打 tag。**
-3. 发版（`git tag vX.Y.Z`）必须在本地安装包验收通过之后进行；tag 一旦推送，CI 会自动创建公开 Release。
-
-### 本地测试 + 打包命令速查（macOS）
-
-```bash
-# 1. 后端测试
-cd desktop/backend
-.venv/bin/python -m pytest tests/ -q
-
-# 2. 前端构建（产物内嵌进后端二进制）
-cd ../web && npm ci && npm run build
-
-# 3. PyInstaller 打后端侧车
-cd ..
-python -m PyInstaller backend.spec --noconfirm --distpath backend-dist --workpath backend-build
-
-# 4. Electron 出包（产物在 desktop/release/）
-npm ci && npm run dist:mac
-```
-
-Windows 包无法在 macOS 上交叉构建（PyInstaller 限制），由 CI 在 Windows runner 上构建。
+- 本项目只保留 Docker 运行方式：无 Electron 壳、无桌面打包/发布脚本、无 PyInstaller。
+- 改动后本地跑后端测试（`cd desktop/backend && python -m pytest tests/ -q`）与前端构建（`cd desktop/web && npm ci && npm run build`），CI 只做测试 + Docker 镜像构建验证。
+- 维护者确认后再 commit/push。
 
 ## 版本号规则（客户端 + 油猴脚本）
 

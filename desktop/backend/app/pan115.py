@@ -456,7 +456,7 @@ class Pan115Client:
             except Exception as error:
                 # 账号失效/分享失效/限流换端点也一样，立即短路，别三端点全试；
                 # 这类错误与端点健康无关，不记失败分
-                if classify_pan115_account_error(error) in ("expired", "share_gone") or is_pan115_rate_limited_error(error):
+                if classify_pan115_account_error(error) in ("expired", "share_gone", "file_gone") or is_pan115_rate_limited_error(error):
                     raise
                 record_pan115_download_endpoint(self.cookie, label, False)
                 errors.append(f"{label}：{error}")

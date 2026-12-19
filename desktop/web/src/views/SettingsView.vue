@@ -2,7 +2,6 @@
 import { computed, onMounted, ref } from "vue";
 import { useTheme } from "@/composables/useTheme";
 import { useGlobalState } from "@/composables/useGlobalState";
-import { useUpdater } from "@/composables/useUpdater";
 import { adminApi } from "@/api";
 import { displayName, formatBytes } from "@/utils/format";
 import PageHero from "@/components/PageHero.vue";
@@ -147,38 +146,6 @@ const themeOptions = [
   { value: "light" as const, label: "浅色", icon: "mdi-white-balance-sunny", desc: "明亮的冰玻璃" },
   { value: "dark" as const, label: "深色", icon: "mdi-moon-waning-crescent", desc: "深空极光玻璃" },
 ];
-
-// ===== 软件更新 =====
-const updater = useUpdater();
-const appVersion = computed(() => desktopInfo.value?.versions?.app || "");
-
-const updateStatusText = computed(() => {
-  const version = updater.state.info?.version || "";
-  switch (updater.state.status) {
-    case "checking":
-      return "正在检查更新…";
-    case "downloading":
-      return updater.state.percent
-        ? `正在下载新版本 ${version}（${updater.state.percent}%）`
-        : `正在下载新版本 ${version}…`;
-    case "downloaded":
-      return `新版本 ${version} 已就绪，点击「重启并安装」完成升级。`;
-    case "installing":
-      return "正在安装更新，应用即将重启…";
-    case "none":
-      return `已是最新版本${version ? `（${version}）` : ""}。`;
-    case "update-manual":
-      return `发现新版本 ${version}；该版本未包含自动更新组件，请到发布页下载安装。`;
-    case "error":
-      return `检查更新失败：${updater.state.error || "网络不可用"}`;
-    default:
-      return "应用启动后会自动检查 GitHub 新版本。";
-  }
-});
-
-const showOpenReleases = computed(
-  () => updater.state.status === "error" || updater.state.status === "update-manual",
-);
 
 // ===== 服务端口 =====
 const portMode = ref<"auto" | "fixed">("auto");
@@ -361,50 +328,6 @@ onMounted(async () => {
         </FormField>
       </GlassCard>
 
-      <GlassCard
-        v-if="updater.available"
-        title="软件更新"
-        desc="自动检测 GitHub 新版本；下载后重启即可升级，配置与数据不受影响。"
-        icon="mdi-cellphone-arrow-down"
-        :hover="false"
-      >
-        <div class="update-row">
-          <div class="update-copy">
-            <strong>当前版本 {{ appVersion || "未知" }}</strong>
-            <small>{{ updateStatusText }}</small>
-          </div>
-          <div class="update-actions">
-            <v-btn
-              v-if="updater.state.status === 'downloaded'"
-              color="primary"
-              prepend-icon="mdi-restart"
-              @click="updater.install()"
-            >
-              重启并安装
-            </v-btn>
-            <v-btn
-              v-if="showOpenReleases"
-              :color="updater.state.status === 'update-manual' ? 'primary' : undefined"
-              :variant="updater.state.status === 'update-manual' ? 'flat' : 'text'"
-              href="https://github.com/weige146/123Cloud/releases/latest"
-              target="_blank"
-              prepend-icon="mdi-open-in-new"
-            >
-              打开发布页
-            </v-btn>
-            <v-btn
-              v-if="updater.state.status !== 'downloaded' && updater.state.status !== 'update-manual'"
-              variant="tonal"
-              prepend-icon="mdi-refresh"
-              :loading="updater.state.status === 'checking' || updater.state.status === 'downloading'"
-              @click="updater.check()"
-            >
-              检查更新
-            </v-btn>
-          </div>
-        </div>
-      </GlassCard>
-
       <GlassCard title="关于" desc="123Cloud — Telegram 投稿与 115 协作工作台。" icon="mdi-information-outline" :hover="false">
         <div class="kv-grid">
           <div class="kv-tile">
@@ -418,10 +341,6 @@ onMounted(async () => {
           <div class="kv-tile">
             <div class="kv-tile-label">运行平台</div>
             <div class="kv-tile-value">{{ desktopInfo?.platform || "browser" }}</div>
-          </div>
-          <div v-if="desktopInfo?.versions?.electron" class="kv-tile">
-            <div class="kv-tile-label">Electron</div>
-            <div class="kv-tile-value">{{ desktopInfo.versions.electron }}</div>
           </div>
         </div>
       </GlassCard>

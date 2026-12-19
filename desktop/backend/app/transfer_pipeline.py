@@ -54,7 +54,7 @@ OFFLINE_RESUBMIT_BACKOFF_MS = [15_000, 30_000, 60_000]
 # 取 115 直链的超时：此时还没建 123 离线任务，超时判失败是安全的
 #（建离线任务本身不设超时取消——请求可能已在 123 侧生效，取消只会
 # 让 taskId 丢失、恢复时重复提交；阻塞问题由 fill 派发化解决）
-TRANSFER_SOURCE_URL_TIMEOUT_MS = 120_000
+TRANSFER_SOURCE_URL_TIMEOUT_MS = 90_000
 # 排队等全局名额的上限默认值（可被配置 offlinePendingTimeoutMs 覆盖）：
 # 超限判失败（从未提交到 123，重跑安全），避免名额被占时无限挂起
 OFFLINE_PENDING_TIMEOUT_MS = 2 * 60 * 60 * 1000
@@ -1254,7 +1254,7 @@ class OfflineDownloadManager:
         task = self.pipeline.task
         pan123 = self.pipeline.pan123
         transfer_config = self.pipeline.config
-        poll_ms = max(2000, int(transfer_config.get("offlinePollMs") or 5000))
+        poll_ms = max(50, int(transfer_config.get("offlinePollMs") or 5000))  # 配置层已 clamp 到 >=3000，这里下限只为测试可调小
         max_polls = max(1, int(transfer_config.get("offlineMaxPolls") or 240))
         deadline_ms = _offline_wait_deadline_ms(max_polls * poll_ms)
         # 心跳：不写日志，只用来定期回写任务、及时感知"任务被删除/取消"

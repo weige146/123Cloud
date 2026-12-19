@@ -174,6 +174,11 @@ PAN115_DOWNLOAD_MAX_ATTEMPTS = _env_int(
 PAN115_DOWNLOAD_RETRY_BASE_MS = _env_int(
     "TRANSFER_115_DOWNLOAD_RETRY_BASE_MS", 8000, min_value=0, max_value=300_000
 )
+# 单次取直链尝试的超时：源文件失效时 115 直链接口会长时间挂起，
+# 30 秒快速失败后按 transient 退避重试（真限流响应快，不受影响）
+PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS = _env_int(
+    "TRANSFER_115_DOWNLOAD_ATTEMPT_TIMEOUT_MS", 30_000, min_value=5_000, max_value=120_000
+)
 # 取直链全局并发（不同账号可并行；同账号仍由令牌桶串行+间隔，见 _enqueue_pan115_download）
 PAN115_DOWNLOAD_CONCURRENCY = _env_int(
     "TRANSFER_115_DOWNLOAD_CONCURRENCY", 2, min_value=1, max_value=3
@@ -1778,7 +1783,10 @@ class TransferService:
                     str(file.get("id") or ""),
                 )
 
-            return await self._enqueue_pan115_download(_fetch, account=account)
+            return await asyncio.wait_for(
+                self._enqueue_pan115_download(_fetch, account=account),
+                timeout=PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS / 1000,
+            )
 
         async def _attempt(
             client: Pan115TransferClient, account: Optional[Dict[str, str]]
@@ -1848,6 +1856,12 @@ class TransferService:
             except Exception as error:
                 last_error = str(error)
                 classification = classify_pan115_account_error(error)
+                if classification == "file_gone":
+                    # 源文件已不在 115 上：终态，换号/重试都无意义，不扣账号分
+                    raise RuntimeError(
+                        f"源文件已删除（115 返回文件不存在或已删除）：{_display_path(file)}，"
+                        "请确认 115 源文件后重新运行"
+                    ) from error
                 if classification != "share_gone":
                     self._record_account_result(
                         candidate, ok=False,
