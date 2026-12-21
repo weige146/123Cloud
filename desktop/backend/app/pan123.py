@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from .netproxy import pan_proxy_kwargs
+
 
 OPEN_API_BASE = "https://open-api.123pan.com"
 PAN_LOGIN_USER_AGENT = (
@@ -115,6 +117,7 @@ class _HttpClientPool:
                 timeout=self.timeout,
                 limits=httpx.Limits(max_connections=6, max_keepalive_connections=6, keepalive_expiry=30.0),
                 gate=_READ_GATE,
+                trust_env=False, **pan_proxy_kwargs(),
             )
         return self._read_client
 
@@ -124,6 +127,7 @@ class _HttpClientPool:
                 timeout=self.timeout,
                 limits=httpx.Limits(max_connections=3, max_keepalive_connections=3, keepalive_expiry=30.0),
                 gate=_WRITE_GATE,
+                trust_env=False, **pan_proxy_kwargs(),
             )
         return self._write_client
 

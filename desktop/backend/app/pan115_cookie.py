@@ -8,6 +8,8 @@ from typing import Any, Dict, Optional
 
 import httpx
 
+from .netproxy import pan_proxy_kwargs
+
 
 PAN115_QR_SESSION_TTL_MS = max(60_000, int(os.environ.get("PAN115_QR_SESSION_TTL_MS") or 120_000))
 PAN115_REQUEST_TIMEOUT_MS = max(5_000, int(os.environ.get("PAN115_REQUEST_TIMEOUT_MS") or 15_000))
@@ -143,7 +145,7 @@ async def confirm_pan115_qr_login(session: Dict[str, Any]) -> Dict[str, Any]:
 
 
 async def fetch_pan115(url: str, method: str = "GET", params: Optional[Dict[str, str]] = None, data: Optional[Dict[str, str]] = None) -> httpx.Response:
-    async with httpx.AsyncClient(timeout=PAN115_REQUEST_TIMEOUT_MS / 1000, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=PAN115_REQUEST_TIMEOUT_MS / 1000, follow_redirects=True, trust_env=False, **pan_proxy_kwargs()) as client:
         return await client.request(method, url, params=params, data=data, headers={"user-agent": PAN115_USER_AGENT})
 
 

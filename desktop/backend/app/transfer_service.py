@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import httpx
 
+from .netproxy import format_error, pan_proxy_kwargs
 from .pan115 import (
     USER_AGENT as PAN115_USER_AGENT,
     local_list_count,
@@ -1540,7 +1541,7 @@ class TransferService:
                         entry["method"] = "123_api_reuse"
                         entry["error"] = f"创建目录失败：{error}"
                         entry["finishedAt"] = _utc_now_iso()
-                        _add_task_log(task, "warn", f"创建目录失败：{'/'.join([*path, name])}（{error}）")
+                        _add_task_log(task, "warn", f"创建目录失败：{'/'.join([*path, name])}（{format_error(error)}）")
                         continue
                     entry["id"] = dir_id
                     entry["status"] = "success"
@@ -1558,7 +1559,7 @@ class TransferService:
                     entry["status"] = "failed"
                     entry["error"] = f"列取分享子目录失败：{error}"
                     entry["finishedAt"] = _utc_now_iso()
-                    _add_task_log(task, "warn", f"列取分享子目录失败：{'/'.join([*path, name])}（{error}）")
+                    _add_task_log(task, "warn", f"列取分享子目录失败：{'/'.join([*path, name])}（{format_error(error)}）")
                     continue
                 await self._stage_share_items(
                     task, client, share_url, share_password, child_items or [],
@@ -1582,7 +1583,7 @@ class TransferService:
                 entry["finishedAt"] = _utc_now_iso()
                 self._add_aggregated_task_log(
                     task, "warn", "share-md5-fail",
-                    f"秒传失败：{'/'.join([*path, name])}（{error}）",
+                    f"秒传失败：{'/'.join([*path, name])}（{format_error(error)}）",
                 )
             else:
                 if reused_id:
@@ -1635,7 +1636,7 @@ class TransferService:
                     _add_task_log(task, "info", f"115 分享解析成功：{account['name']}")
                 return {"accountIndex": index, "inspection": inspection}
             except Exception as error:
-                message = str(error)
+                message = format_error(error)
                 errors.append(f"{account['name']}：{message}")
                 classification = classify_pan115_account_error(error)
                 if classification != "share_gone":
@@ -1688,8 +1689,8 @@ class TransferService:
                 endpoint="local_inspect",
             )
             if classification == "expired":
-                await self._mark_account_cooling(task, account, str(error))
-            raise RuntimeError(f"{account['name']}：{error}") from error
+                await self._mark_account_cooling(task, account, format_error(error))
+            raise RuntimeError(f"{account['name']}：{format_error(error)}") from error
         finally:
             await _close_quietly(client, "115 本地盘解析 client")
 
@@ -1996,7 +1997,7 @@ class TransferService:
                     classification=classify_pan115_account_error(error),
                     endpoint="delete_source",
                 )
-                _add_task_log(task, "warn", f"115 源文件删除失败，已保留：{_display_path(file)}（{error}）")
+                _add_task_log(task, "warn", f"115 源文件删除失败，已保留：{_display_path(file)}（{format_error(error)}）")
             finally:
                 file["pan115DeletePending"] = False
                 # 批量删除时高频保存走节流；任务终态保存会 force 落库
@@ -2402,6 +2403,7 @@ class TransferService:
                 timeout=15.0,
                 follow_redirects=True,
                 limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                trust_env=False, **pan_proxy_kwargs(),
             )
             self._probe_http_client = client
         return client
@@ -2468,7 +2470,7 @@ class TransferService:
             # HEAD 网络层失败也转 GET 复核，由 GET 结果决定
             self._add_aggregated_task_log(
                 task, "warn", "probe-head-error",
-                f"115 直链 HEAD 预检异常，转 GET 复核：{_display_path(file)}（{error}）",
+                f"115 直链 HEAD 预检异常，转 GET 复核：{_display_path(file)}（{format_error(error)}）",
             )
 
         # GET 必须流式：服务端若忽略 Range 想整包下发，只看响应头就关连接，

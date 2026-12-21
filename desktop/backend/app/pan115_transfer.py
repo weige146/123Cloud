@@ -14,6 +14,8 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set
 import httpx
 from urllib.parse import parse_qs, quote, urlparse, urlencode
 
+from .netproxy import format_error, pan_proxy_kwargs
+
 logger = logging.getLogger(__name__)
 
 
@@ -178,7 +180,8 @@ class Pan115TransferClient:
         # 115 大分享单页响应大且慢，httpx 默认 5 秒读超时会直接掐断解析阶段；
         # 不跟随重定向：3xx 按错误抛，避免被重定向到内网地址（SSRF）且不复检
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False
+            timeout=httpx.Timeout(60.0, connect=10.0), follow_redirects=False,
+            trust_env=False, **pan_proxy_kwargs(),
         )
         self._list_interval_ms = max(0, min(10000, _int_value(list_interval_ms, PAN115_SHARE_LIST_INTERVAL_MS)))
         self._last_list_at = 0.0
@@ -667,21 +670,41 @@ class Pan115TransferClient:
         data: Optional[Dict[str, str]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        response = await self._client.request(
-            method,
-            url,
-            params=params,
-            data=data,
-            headers={
-                "accept": "application/json, text/plain, */*",
-                "cookie": self._cookie,
-                "user-agent": _USER_AGENT,
-                **(headers or {}),
-            },
-        )
-        payload = await _read_json_response(response, label)
-        _assert_pan115_ok(response, payload, label)
-        return payload
+        # 本地盘列目录/目录解析此前一次连接超时就整任务失败（分享列表有重试、
+        # 本地盘没有，2026-12-18/19/21 三次空错误失败）。GET 幂等请求按
+        # transient 分类指数退避重试，与分享列表同一套参数；非 GET 不重试，
+        # 避免删除等写操作重复执行。
+        attempts = PAN115_SHARE_LIST_MAX_ATTEMPTS if method.upper() == "GET" else 1
+        last_error: Optional[Exception] = None
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    url,
+                    params=params,
+                    data=data,
+                    headers={
+                        "accept": "application/json, text/plain, */*",
+                        "cookie": self._cookie,
+                        "user-agent": _USER_AGENT,
+                        **(headers or {}),
+                    },
+                )
+                payload = await _read_json_response(response, label)
+                _assert_pan115_ok(response, payload, label)
+                return payload
+            except Exception as error:
+                last_error = error
+                if attempt >= attempts or classify_pan115_account_error(error) != "transient":
+                    raise
+                delay_ms = PAN115_SHARE_LIST_RETRY_BASE_MS * (2 ** (attempt - 1))
+                logger.warning(
+                    "%s 暂时失败，%s 秒后重试（第 %s/%s 次）：%s",
+                    label, delay_ms / 1000, attempt, attempts, format_error(error),
+                )
+                await asyncio.sleep(delay_ms / 1000)
+        assert last_error is not None
+        raise last_error
 
 
 # ---------------------------------------------------------------------------

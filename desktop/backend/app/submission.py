@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 import httpx
 
 from .defaults import DEFAULT_SUBMISSION_CONFIG
+from .netproxy import pan_proxy_kwargs
 from .pan115 import (
     extract_pan115_offline_links,
     submit_115_offline_from_text,
@@ -1308,7 +1309,7 @@ async def inspect_share_html(link: Dict[str, Any]) -> Dict[str, Any]:
     if not clean_url.startswith("http"):
         return {"title": "", "fileNames": [], "size": "", "rawText": ""}
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers={"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36", "accept": "text/html,application/xhtml+xml"}) as client:
+        async with httpx.AsyncClient(timeout=8.0, headers={"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/120 Safari/537.36", "accept": "text/html,application/xhtml+xml"}, trust_env=False, **pan_proxy_kwargs()) as client:
             response = await client.get(clean_url)
         if response.status_code >= 400:
             return {"title": "", "fileNames": [], "size": "", "rawText": ""}
@@ -1331,7 +1332,7 @@ async def fetch_share_items(link: Dict[str, Any], share_key: str, parent_file_id
     items: List[Dict[str, Any]] = []
     page = 1
     next_token = "0"
-    async with httpx.AsyncClient(timeout=12.0, headers={"user-agent": "Mozilla/5.0", "accept": "application/json", "referer": str(link.get("cleanUrl") or "")}) as client:
+    async with httpx.AsyncClient(timeout=12.0, headers={"user-agent": "Mozilla/5.0", "accept": "application/json", "referer": str(link.get("cleanUrl") or "")}, trust_env=False, **pan_proxy_kwargs()) as client:
         while True:
             params = {
                 "limit": "100",

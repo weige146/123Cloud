@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
 
+from .netproxy import pan_proxy_kwargs
 from .pan115_cipher import build_upload_request, decode_upload_response
 from .pan115_transfer import (
     PAN115_MAX_DIR_DEPTH,
@@ -318,6 +319,7 @@ class Pan115Client:
                 timeout=self.timeout,
                 follow_redirects=True,
                 event_hooks={"response": [self._check_redirect]},
+                trust_env=False, **pan_proxy_kwargs(),
             )
             self._http_loop_id = loop_id
         return self._http

@@ -33,6 +33,7 @@ from uuid import uuid4
 
 import httpx
 
+from .netproxy import pan_proxy_kwargs
 from .pan115 import Pan115Client, select_115_account
 from .pan115_transfer import PAN123_OFFLINE_USER_AGENT
 from .pan123 import Pan123OpenAPIClient
@@ -491,7 +492,7 @@ class TransferPipeline123to115:
             "user-agent": PAN123_OFFLINE_USER_AGENT,
         }
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0), follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0), follow_redirects=True, trust_env=False, **pan_proxy_kwargs()) as client:
                 async with client.stream("GET", url, headers=headers) as response:
                     status_code = response.status_code
                     content_length = int(response.headers.get("content-length") or 0)

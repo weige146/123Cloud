@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import movie_library_db
 from .movie_library import etag_hex, order_play_items, season_episode_label
+from .netproxy import pan_proxy_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ async def web_download_url(author_token: str, login_uuid: str = "", *,
     }
     if str(login_uuid or "").strip():
         headers["loginuuid"] = str(login_uuid).strip()
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, trust_env=False, **pan_proxy_kwargs()) as client:
         resp = await client.post(
             "https://yun.123pan.com/b/api/file/download_info",
             json={

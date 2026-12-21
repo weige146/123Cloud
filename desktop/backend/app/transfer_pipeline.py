@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from .netproxy import format_error
 from .pan115_transfer import Pan115TransferClient
 from .pan123 import Pan123OpenAPIClient
 
@@ -821,7 +822,7 @@ class OfflineDownloadManager:
                 self._fill_error = error
             except Exception as error:  # fill 本身只派发，异常不应拖死等待循环
                 _add_unique_task_log(
-                    self.pipeline.task, "warn", f"补交离线任务暂时失败，下一轮重试（{error}）",
+                    self.pipeline.task, "warn", f"补交离线任务暂时失败，下一轮重试（{format_error(error)}）",
                 )
         task = asyncio.create_task(_run())
         self._submit_tasks.add(task)
@@ -866,7 +867,7 @@ class OfflineDownloadManager:
         except Exception as error:
             _add_unique_task_log(
                 self.pipeline.task, "warn",
-                f"归还离线名额失败，任务结束时重试：{_display_path(item.file)}（{error}）",
+                f"归还离线名额失败，任务结束时重试：{_display_path(item.file)}（{format_error(error)}）",
             )
             return
         item.slot_held = False
@@ -937,7 +938,7 @@ class OfflineDownloadManager:
                 raise
             except Exception as error:
                 _add_unique_task_log(
-                    self.pipeline.task, "warn", f"抢离线名额暂时失败，稍后重试（{error}）",
+                    self.pipeline.task, "warn", f"抢离线名额暂时失败，稍后重试（{format_error(error)}）",
                 )
             waited_ms = time.monotonic() * 1000 - item.queued_ms
             if waited_ms >= deadline_ms:
@@ -1008,7 +1009,7 @@ class OfflineDownloadManager:
                 except Exception as error:
                     _add_task_log(
                         task, "warn",
-                        f"等名额后重新获取直链失败，改用原直链提交：{display}（{error}）",
+                        f"等名额后重新获取直链失败，改用原直链提交：{display}（{format_error(error)}）",
                     )
             # 快照紧贴提交前拍：之后新出现的文件才算"提交后落盘"（大小-only
             # 认领/疑似错误页判定都以此差集为准），拍早了会把无关新文件算进来
@@ -1058,7 +1059,7 @@ class OfflineDownloadManager:
                 self._note_progress()
                 _add_task_log(
                     task, "warn",
-                    f"提交离线时连接异常，任务可能已在 123 侧创建（任务号未知）：{display}（{error}）。"
+                    f"提交离线时连接异常，任务可能已在 123 侧创建（任务号未知）：{display}（{format_error(error)}）。"
                     f"将观察落盘认领，不重复提交",
                 )
                 try:
@@ -1107,7 +1108,7 @@ class OfflineDownloadManager:
                 _add_task_log(
                     self.pipeline.task, "warn",
                     f"123 离线通道繁忙，{wait_ms // 1000} 秒后重试提交"
-                    f"（第 {attempt}/{len(OFFLINE_SUBMIT_BACKOFF_MS)} 次）：{_display_path(file)}（{error}）",
+                    f"（第 {attempt}/{len(OFFLINE_SUBMIT_BACKOFF_MS)} 次）：{_display_path(file)}（{format_error(error)}）",
                 )
                 await _delay(wait_ms)
         raise last_error or RuntimeError("123 离线任务提交失败")
@@ -1139,7 +1140,7 @@ class OfflineDownloadManager:
             _add_task_log(
                 self.pipeline.task, "error",
                 f"{stage}失败，下一轮重试（第 {item.finalize_attempts}/{TRANSFER_FINALIZE_MAX_ATTEMPTS} 次）："
-                f"{_display_path(item.file)}（{error}）",
+                f"{_display_path(item.file)}（{format_error(error)}）",
             )
 
     async def _check_pending_deadlines(self) -> bool:
@@ -1383,7 +1384,7 @@ class OfflineDownloadManager:
                             raise
                         except Exception as error:
                             list_failed = True
-                            _add_unique_task_log(task, "warn", f"123 目标目录暂时查不动，本轮跳过（{error}）")
+                            _add_unique_task_log(task, "warn", f"123 目标目录暂时查不动，本轮跳过（{format_error(error)}）")
                     if not created and not skip_listing and listing is not None:
                         try:
                             suspicious = await self._find_suspicious_artifact(item, listing)
@@ -1603,7 +1604,7 @@ class OfflineDownloadManager:
         except Exception as error:
             _add_task_log(
                 task, "warn",
-                f"重新获取 115 直链失败，改用上次地址重试：{_display_path(file)}（{error}）",
+                f"重新获取 115 直链失败，改用上次地址重试：{_display_path(file)}（{format_error(error)}）",
             )
         stale = str(file.get("sourceUrl") or "")
         if not stale:
@@ -1653,7 +1654,7 @@ class OfflineDownloadManager:
             except (TaskCancelled, asyncio.CancelledError):
                 raise
             except Exception as error:
-                _add_task_log(task, "warn", f"记录哈希学习表失败（不影响搬运结果）：{_display_path(file)}（{error}）")
+                _add_task_log(task, "warn", f"记录哈希学习表失败（不影响搬运结果）：{_display_path(file)}（{format_error(error)}）")
             try:
                 await self.pipeline._queue_source_deletion(
                     file, item.account or service._fallback_account(),
@@ -1661,7 +1662,7 @@ class OfflineDownloadManager:
             except (TaskCancelled, asyncio.CancelledError):
                 raise
             except Exception as error:
-                _add_task_log(task, "warn", f"登记删除 115 源文件失败，收尾时重试：{_display_path(file)}（{error}）")
+                _add_task_log(task, "warn", f"登记删除 115 源文件失败，收尾时重试：{_display_path(file)}（{format_error(error)}）")
         else:
             _add_task_log(
                 task, "warn",
@@ -1788,7 +1789,7 @@ class OfflineDownloadManager:
                 # 没删掉就不能判"已移入回收站"：保留观察，下一轮重试
                 _add_unique_task_log(
                     task, "warn",
-                    f"疑似错误页文件移入回收站失败，下一轮重试：{_display_path(file)}（{error}）",
+                    f"疑似错误页文件移入回收站失败，下一轮重试：{_display_path(file)}（{format_error(error)}）",
                 )
                 continue
             self.pipeline.dir_cache.invalidate_dir(item.target_dir_id)
@@ -2152,7 +2153,7 @@ class TransferPipeline:
                         # 已进离线流程的文件由等待循环收尾，这里不重复判失败
                         _add_task_log(
                             task, "warn",
-                            f"文件处理出现异常，已转入离线等待继续处理：{_display_path(file)}（{error}）",
+                            f"文件处理出现异常，已转入离线等待继续处理：{_display_path(file)}（{format_error(error)}）",
                         )
                         continue
                     if not _is_done_file(file) and file.get("status") != "failed":
@@ -2160,7 +2161,7 @@ class TransferPipeline:
                         file["error"] = str(error)
                         file["finishedAt"] = _utc_now_iso()
                         counters["failed"] += 1
-                        _add_task_log(task, "error", f"文件处理失败，已跳过继续搬运其余文件：{_display_path(file)}（{error}）")
+                        _add_task_log(task, "error", f"文件处理失败，已跳过继续搬运其余文件：{_display_path(file)}（{format_error(error)}）")
                     try:
                         if not await self._save_progress():
                             raise TaskCancelled()
@@ -2338,13 +2339,13 @@ class TransferPipeline:
         except (TaskCancelled, asyncio.CancelledError):
             raise
         except Exception as error:
-            _add_task_log(self.task, "warn", f"记录哈希学习表失败（不影响跳过判定）：{_display_path(file)}（{error}）")
+            _add_task_log(self.task, "warn", f"记录哈希学习表失败（不影响跳过判定）：{_display_path(file)}（{format_error(error)}）")
         try:
             await self._queue_source_deletion(file, self.deletion_account())
         except (TaskCancelled, asyncio.CancelledError):
             raise
         except Exception as error:
-            _add_task_log(self.task, "warn", f"登记删除 115 源文件失败，收尾时重试：{_display_path(file)}（{error}）")
+            _add_task_log(self.task, "warn", f"登记删除 115 源文件失败，收尾时重试：{_display_path(file)}（{format_error(error)}）")
 
     def _remember_created_file(self, file_id: Any) -> None:
         try:
@@ -2458,13 +2459,13 @@ class TransferPipeline:
         except (TaskCancelled, asyncio.CancelledError):
             raise
         except Exception as error:
-            _add_task_log(task, "warn", f"秒传收尾（改名/学哈希）失败，不影响成功结果：{display}（{error}）")
+            _add_task_log(task, "warn", f"秒传收尾（改名/学哈希）失败，不影响成功结果：{display}（{format_error(error)}）")
         try:
             await self._queue_source_deletion(file, self.deletion_account())
         except (TaskCancelled, asyncio.CancelledError):
             raise
         except Exception as error:
-            _add_task_log(task, "warn", f"登记删除 115 源文件失败，收尾时重试：{display}（{error}）")
+            _add_task_log(task, "warn", f"登记删除 115 源文件失败，收尾时重试：{display}（{format_error(error)}）")
 
     async def _try_rapid(self, file: Dict[str, Any], kind: str, hash_value: str) -> bool:
         """一次秒传尝试（同哈希单飞 + 负缓存）。返回是否已秒传成功。"""
@@ -2527,7 +2528,7 @@ class TransferPipeline:
                             return True
                     _add_task_log(
                         task, "warn",
-                        f"{kind.upper()} 秒传出错，转离线下载：{display}（{error}）",
+                        f"{kind.upper()} 秒传出错，转离线下载：{display}（{format_error(error)}）",
                     )
                     return False
                 if reused_file_id:
@@ -2585,7 +2586,7 @@ class TransferPipeline:
                     except (TaskCancelled, asyncio.CancelledError):
                         raise
                     except Exception as error:
-                        _add_task_log(task, "warn", f"认领收尾（学哈希/删源登记）失败，不影响成功结果：{display}（{error}）")
+                        _add_task_log(task, "warn", f"认领收尾（学哈希/删源登记）失败，不影响成功结果：{display}（{format_error(error)}）")
                 return "reused"
 
             phase = str(file.get("offlineSubmitPhase") or "")
@@ -2677,7 +2678,7 @@ class TransferPipeline:
                 except TaskCancelled:
                     raise
                 except Exception as error:
-                    _add_task_log(task, "warn", f"恢复状态落库失败，继续等待离线任务：{display}（{error}）")
+                    _add_task_log(task, "warn", f"恢复状态落库失败，继续等待离线任务：{display}（{format_error(error)}）")
                 return "resumed"
 
         # SHA1 秒传（同哈希单飞+负缓存，收尾异常不打回离线）
@@ -2728,7 +2729,7 @@ class TransferPipeline:
                 except (TaskCancelled, asyncio.CancelledError):
                     raise
                 except Exception as error:
-                    _add_task_log(task, "warn", f"重新登记删除 115 源文件失败：{_display_path(file)}（{error}）")
+                    _add_task_log(task, "warn", f"重新登记删除 115 源文件失败：{_display_path(file)}（{format_error(error)}）")
             retry_deletions = [
                 t for t in task.get("_pendingPan115Deletions", []) if not t.done()
             ]
@@ -2893,7 +2894,7 @@ class TransferPipeline:
                 raise
             except Exception as error:
                 self._offline_list_error = error
-                _add_unique_task_log(self.task, "warn", f"123 离线列表暂时查不到，先按任务仍在处理（{error}）")
+                _add_unique_task_log(self.task, "warn", f"123 离线列表暂时查不到，先按任务仍在处理（{format_error(error)}）")
         tasks = self._offline_list_cache or []
         if not tasks:
             if task_id:

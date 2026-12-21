@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "123 Cloud Gateway backend"
 requires-python = ">=3.9"
 dependencies = [
-  "fastapi>=0.100",
+  "fastapi>=0.168.3",
   "uvicorn[standard]>=0.23",
-  "httpx>=0.24",
+  "httpx[socks]>=0.24",
   "pydantic>=1.10",
   "telethon>=1.36",
   "pypinyin>=0.50",
