@@ -181,5 +181,76 @@ class OfflineSlotBookkeepingTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pending.slot_held)
 
 
+class UnknownTaskIdObserveTest(unittest.IsolatedAsyncioTestCase):
+    """taskId 未知观察态防卡死（2026-12-22 实测）：崩溃恢复时 24 个未知
+    文件占满 5 个全局名额、挡住补交，123 离线列表实际为空却整队等满
+    1 小时等待窗口。观察态不占位、不挡 fill，观察 10 分钟就重提。"""
+
+    async def test_unknown_items_do_not_block_fill(self):
+        pipeline = _FakePipeline()
+        manager = _QuietManager(pipeline, max_inflight=1)
+        unknown = tp.OfflineItem({"name": "u.mkv", "size": 10, "targetDirId": "123"}, "123", "0")
+        unknown.submitted = True
+        unknown.task_id_unknown = True
+        unknown.needs_slot = True
+        manager.items.append(unknown)
+        started = []
+
+        async def fake_submit(item):
+            started.append(item)
+
+        manager.submit = fake_submit
+        manager.queue(tp.OfflineItem({"name": "b.mkv", "size": 10, "targetDirId": "123"}, "123", "0"))
+        await asyncio.wait_for(manager.fill(), timeout=1)
+        await asyncio.sleep(0)
+        self.assertEqual(len(started), 1, "未知观察态不应挡住新文件补交")
+        await manager.cancel_submit_tasks()
+
+    async def test_unknown_item_resubmits_after_observe_window_not_full_deadline(self):
+        pipeline = _FakePipeline()
+        pipeline.config = {"offlinePollMs": 50, "offlineMaxPolls": 240}  # 全窗口远大于观察期
+        manager = _QuietManager(pipeline, max_inflight=5)
+        file = {"name": "u.mkv", "size": 10, "targetDirId": "123", "method": "offline",
+                "offlineTaskIdUnknown": True}
+        item = tp.OfflineItem(file, "123", "0")
+        item.submitted = True
+        item.task_id_unknown = True
+        # 提交意图在 11 分钟前：观察期（10 分钟）已满，全窗口还没满
+        item.started_ms = time.monotonic() * 1000 - (tp.OFFLINE_UNKNOWN_OBSERVE_MS + 60_000)
+        item.submitted_ms = item.started_ms
+        manager.items.append(item)
+        resubmitted = []
+
+        async def fake_resubmit(it):
+            resubmitted.append(it)
+            it.done = True
+
+        manager._resubmit_item = fake_resubmit
+        await asyncio.wait_for(manager.wait_all(), timeout=5)
+        self.assertEqual(resubmitted, [item], "观察期满应退避后重提，不等满全窗口")
+
+
+    async def test_resubmit_without_slot_defers_instead_of_blocking_wait_loop(self):
+        # 重提由等待循环内联调用：在里面轮询等名额会冻结落盘认领，
+        # 在飞文件完成也释放不了名额（2026-12-22 死锁实测）
+        pipeline = _FakePipeline()
+
+        class _NoSlotService(_FakeService):
+            async def try_acquire_offline_slot(self):
+                return False
+
+        pipeline.service = _NoSlotService()
+        manager = _QuietManager(pipeline, max_inflight=5)
+        file = {"name": "u.mkv", "size": 10, "targetDirId": "123", "method": "offline"}
+        item = tp.OfflineItem(file, "123", "0")
+        item.submitted = True
+        item.task_id_unknown = True
+        manager.items.append(item)
+        await asyncio.wait_for(manager._resubmit_item(item), timeout=1)
+        self.assertFalse(item.slot_held)
+        self.assertGreater(item.resubmit_not_before_ms, time.monotonic() * 1000)
+        self.assertNotIn("offlineResubmits", file, "延期不应消耗重提次数")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -279,5 +279,35 @@ class SessionStoreTests(unittest.TestCase):
             self.assertFalse((root / "pan123-session.json").exists())
             self.assertTrue((root / "cloud123.db").exists())
 
+    def test_connect_context_manager_closes_and_keeps_transaction_semantics(self):
+        # 2026-12-22 Mac 故障回归：sqlite3 连接的 with 只 commit/rollback 不 close，
+        # 高并发下句柄堆积撞 FD 上限报 unable to open database file。
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory))
+            store.write_value("k", {"v": 1})
+
+            with store._connect() as connection:
+                connection.execute(
+                    "INSERT INTO kv (key, value, updated_at) VALUES ('tx', '1', 'now')")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")  # 退出 with 后连接必须已关闭
+            self.assertEqual(store.read_value("tx"), 1)  # 正常退出仍 commit
+
+            with self.assertRaises(RuntimeError):
+                with store._connect() as connection:
+                    connection.execute(
+                        "INSERT INTO kv (key, value, updated_at) VALUES ('tx2', '2', 'now')")
+                    raise RuntimeError("boom")
+            self.assertIsNone(store.read_value("tx2"))  # 异常退出仍 rollback
+
+            if os.path.isdir("/proc/self/fd"):
+                before = len(os.listdir("/proc/self/fd"))
+                for i in range(300):
+                    store.write_value("k", {"v": i})
+                    store.read_value("k")
+                after = len(os.listdir("/proc/self/fd"))
+                self.assertLessEqual(after - before, 2)
+
 if __name__ == "__main__":
     unittest.main()

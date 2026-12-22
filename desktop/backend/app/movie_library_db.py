@@ -16,6 +16,7 @@ import re
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .session_store import ClosingConnection
 from .movie_library import (
     VIDEO_EXT, channel_from_stored, detail_state_result, fmt_size, infer_technical_detailed,
     new_detail_state, new_tech_state, norm, parse_dir_name, pinyin_keys,
@@ -235,7 +236,7 @@ class LibraryDb:
                         )
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.db_path, timeout=30)
+        connection = sqlite3.connect(self.db_path, timeout=30, factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA journal_mode=WAL")
         return connection
@@ -1555,14 +1556,11 @@ class LibraryDb:
         connection = self._connect()
         try:
             connection.execute("ATTACH DATABASE ? AS bak", (dest,))
-            try:
-                with connection:
-                    for table in self._BACKUP_TABLES:
-                        connection.execute(f"INSERT INTO bak.{table} SELECT * FROM main.{table}")
-                        counts[table] = int(connection.execute(
-                            f"SELECT COUNT(*) FROM bak.{table}").fetchone()[0] or 0)
-            finally:
-                connection.execute("DETACH DATABASE bak")
+            with connection:  # 退出即关闭连接，ATTACH 随之解除，无需 DETACH
+                for table in self._BACKUP_TABLES:
+                    connection.execute(f"INSERT INTO bak.{table} SELECT * FROM main.{table}")
+                    counts[table] = int(connection.execute(
+                        f"SELECT COUNT(*) FROM bak.{table}").fetchone()[0] or 0)
         finally:
             connection.close()
         return counts
@@ -1585,33 +1583,30 @@ class LibraryDb:
         result: Dict[str, int] = {}
         try:
             connection.execute("ATTACH DATABASE ? AS bak", (src,))
-            try:
-                with connection:
-                    for table in self._BACKUP_TABLES:
-                        if table not in tables:
-                            result[table] = 0
-                            continue
-                        total = int(connection.execute(f"SELECT COUNT(*) FROM bak.{table}").fetchone()[0] or 0)
-                        if table == "library_playback":
-                            # SELECT 形式的 upsert 需要占位 WHERE 消除 ON CONFLICT 歧义；
-                            # 同一条记录保留 updated_at 较新的那份（本地新就不被旧备份覆盖）
-                            cursor = connection.execute(
-                                "INSERT INTO main.library_playback SELECT * FROM bak.library_playback WHERE true"
-                                " ON CONFLICT(dir, file_path) DO UPDATE SET"
-                                " season=excluded.season, episode=excluded.episode,"
-                                " cloud_file_id=excluded.cloud_file_id, position_sec=excluded.position_sec,"
-                                " duration_sec=excluded.duration_sec, watched=excluded.watched,"
-                                " updated_at=excluded.updated_at"
-                                " WHERE excluded.updated_at > library_playback.updated_at")
-                            result[table] = max(0, cursor.rowcount or 0)
-                        else:
-                            cursor = connection.execute(
-                                f"INSERT OR IGNORE INTO main.{table} SELECT * FROM bak.{table}")
-                            inserted = max(0, cursor.rowcount or 0)
-                            result[table] = inserted
-                            result[f"{table}_skipped"] = max(0, total - inserted)
-            finally:
-                connection.execute("DETACH DATABASE bak")
+            with connection:  # 退出即关闭连接，ATTACH 随之解除，无需 DETACH
+                for table in self._BACKUP_TABLES:
+                    if table not in tables:
+                        result[table] = 0
+                        continue
+                    total = int(connection.execute(f"SELECT COUNT(*) FROM bak.{table}").fetchone()[0] or 0)
+                    if table == "library_playback":
+                        # SELECT 形式的 upsert 需要占位 WHERE 消除 ON CONFLICT 歧义；
+                        # 同一条记录保留 updated_at 较新的那份（本地新就不被旧备份覆盖）
+                        cursor = connection.execute(
+                            "INSERT INTO main.library_playback SELECT * FROM bak.library_playback WHERE true"
+                            " ON CONFLICT(dir, file_path) DO UPDATE SET"
+                            " season=excluded.season, episode=excluded.episode,"
+                            " cloud_file_id=excluded.cloud_file_id, position_sec=excluded.position_sec,"
+                            " duration_sec=excluded.duration_sec, watched=excluded.watched,"
+                            " updated_at=excluded.updated_at"
+                            " WHERE excluded.updated_at > library_playback.updated_at")
+                        result[table] = max(0, cursor.rowcount or 0)
+                    else:
+                        cursor = connection.execute(
+                            f"INSERT OR IGNORE INTO main.{table} SELECT * FROM bak.{table}")
+                        inserted = max(0, cursor.rowcount or 0)
+                        result[table] = inserted
+                        result[f"{table}_skipped"] = max(0, total - inserted)
         except sqlite3.DatabaseError as error:
             raise ValueError(f"备份文件与当前版本不兼容：{error}")
         finally:

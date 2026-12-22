@@ -77,6 +77,11 @@ OFFLINE_ROOT_LIST_CACHE_MS = 45_000
 OFFLINE_SUBMIT_LIST_GRACE_MS = 10_000
 # 无任何进展（无完成/失败/新提交）超过此时长打一条停滞告警，之后每 10 分钟一条
 OFFLINE_STALL_WARN_MS = 10 * 60 * 1000
+# taskId 未知观察上限：任务可能已在 123 侧创建但 ID 没落库时，只观察
+# 落盘这么久（从提交意图时刻起算，重启不重置）就退避重提，不等满
+# 整个离线等待窗口（配置可达 1 小时以上）；观察态也不占全局名额、
+# 不挡新文件提交，否则一批未知文件能把名额占满、整队干等
+OFFLINE_UNKNOWN_OBSERVE_MS = 10 * 60 * 1000
 # 秒传负缓存时长：同一 sha1/etag 秒传未命中后，时长内同哈希文件不再重复试
 RAPID_NEGATIVE_CACHE_MS = 10 * 60 * 1000
 # 各类任务级缓存/登记表的上限，防超大任务内存无界增长
@@ -800,11 +805,13 @@ class OfflineDownloadManager:
             async with self._fill_lock:
                 if not self.pending:
                     return
-                if any(i.needs_slot and not i.slot_held and not i.done and not i.failed for i in self.items):
+                if any(i.needs_slot and not i.task_id_unknown and not i.slot_held and not i.done and not i.failed for i in self.items):
                     # 有断点恢复任务还没占到全局名额：先不提交新文件
                     return
-                # 已提交 + 正在提交都算在飞，别超本地并发
-                if len(self.inflight_items()) + self._submitting >= self.max_inflight:
+                # 已提交（taskId 已知）+ 正在提交都算在飞，别超本地并发；
+                # taskId 未知观察态不占位，否则一批未知文件堵死补交
+                known_inflight = [i for i in self.inflight_items() if not i.task_id_unknown]
+                if len(known_inflight) + self._submitting >= self.max_inflight:
                     return
                 item = self.pending.pop(0)
                 item.submitting = True
@@ -1057,6 +1064,8 @@ class OfflineDownloadManager:
                 item.submitted_ms = time.monotonic() * 1000
                 item.started_ms = item.submitted_ms
                 self._note_progress()
+                # 观察态不占全局名额：归还，重提时再抢
+                await self._release_slot(item)
                 _add_task_log(
                     task, "warn",
                     f"提交离线时连接异常，任务可能已在 123 侧创建（任务号未知）：{display}（{format_error(error)}）。"
@@ -1192,10 +1201,28 @@ class OfflineDownloadManager:
         task = self.pipeline.task
         file = item.file
         resubmits = int(file.get("offlineResubmits") or 0)
-        file["offlineResubmits"] = resubmits + 1
-        item.resubmit_not_before_ms = 0.0
         create_attempted = False
         try:
+            if not item.slot_held:
+                # 观察态没占名额：重提前先抢。绝不能在这里轮询等名额——
+                # 本函数由等待循环内联调用，堵住它就没人轮询落盘认领，
+                # 在飞文件完成了也释放不了名额，全队死锁（2026-12-22 实测）。
+                # 抢不到就延期 30 秒，等待循环继续照看其他文件，下一轮再试
+                try:
+                    acquired = await self.pipeline.service.try_acquire_offline_slot()
+                except Exception:
+                    acquired = False
+                if not acquired:
+                    item.resubmit_not_before_ms = time.monotonic() * 1000 + 30_000
+                    _add_unique_task_log(
+                        task, "warn",
+                        f"离线名额已满，重新提交延期等待名额：{_display_path(file)}",
+                    )
+                    return
+                item.slot_held = True
+                item.needs_slot = False
+            file["offlineResubmits"] = resubmits + 1
+            item.resubmit_not_before_ms = 0.0
             # 重提前强制落库重提计数+阶段，进程挂掉重启后不会无限重提
             file["offlineSubmitPhase"] = "creating"
             file["offlineSubmitIntentAt"] = _utc_now_iso()
@@ -1221,6 +1248,7 @@ class OfflineDownloadManager:
                 item.task_id_unknown = True
                 item.started_ms = time.monotonic() * 1000
                 item.submitted_ms = item.started_ms
+                await self._release_slot(item)
                 _add_task_log(
                     task, "warn",
                     f"重新提交时连接异常，新任务可能已在 123 侧创建（任务号未知）："
@@ -1297,8 +1325,13 @@ class OfflineDownloadManager:
                     if file_dir_id.isdigit() and file_dir_id != item.target_dir_id:
                         item.target_dir_id = file_dir_id
                     now_ms = time.monotonic() * 1000
+                    # taskId 未知只观察短窗口就重提，不等满整个等待窗口
+                    item_deadline_ms = (
+                        min(deadline_ms, OFFLINE_UNKNOWN_OBSERVE_MS)
+                        if item.task_id_unknown else deadline_ms
+                    )
                     past_deadline = (
-                        now_ms - item.started_ms >= deadline_ms
+                        now_ms - item.started_ms >= item_deadline_ms
                         and now_ms >= item.resubmit_not_before_ms
                     )
                     # 离线状态稀疏轮询（60-120 秒一次）：提前发现 failed
@@ -1447,7 +1480,7 @@ class OfflineDownloadManager:
                         continue
                     if list_failed:
                         continue
-                    if time.monotonic() * 1000 - item.started_ms < deadline_ms:
+                    if time.monotonic() * 1000 - item.started_ms < item_deadline_ms:
                         continue
                     if time.monotonic() * 1000 < item.resubmit_not_before_ms:
                         # 重提退避中：只做上面的落盘检测，不轮询离线状态
@@ -2659,9 +2692,13 @@ class TransferPipeline:
                     OFFLINE_STATUS_PROBE_MIN_MS, OFFLINE_STATUS_PROBE_MAX_MS,
                 )
                 # 占全局名额：抢不到先标记 needs_slot，等待循环补抢且补抢前
-                # 不提交新文件，避免恢复任务把全局并发顶破
+                # 不提交新文件，避免恢复任务把全局并发顶破。
+                # taskId 未知观察态例外：123 侧未必真有任务，不占名额、
+                # 不挡新提交，观察期满重提时再抢
                 try:
-                    if await service.try_acquire_offline_slot():
+                    if task_id_unknown:
+                        pass
+                    elif await service.try_acquire_offline_slot():
                         resumed_item.slot_held = True
                     else:
                         resumed_item.needs_slot = True

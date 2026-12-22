@@ -25,6 +25,28 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class ClosingConnection(sqlite3.Connection):
+    """sqlite3 连接的上下文管理器只 commit/rollback、不 close，
+    高并发下连接句柄堆积会撞文件描述符上限（2026-12-22 Mac 故障）。
+    子类在 __exit__ 里保持原事务语义，最后显式关闭连接。
+    同一连接可嵌套 with（如影库 _migrate 内层 with conn），
+    只在最外层退出时关闭。"""
+
+    _ctx_depth = 0
+
+    def __enter__(self):
+        self._ctx_depth += 1
+        return super().__enter__()
+
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        self._ctx_depth -= 1
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            if self._ctx_depth <= 0:
+                self.close()
+
+
 class SessionStore:
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
@@ -960,7 +982,7 @@ class SessionStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.db_file, timeout=30)
+        connection = sqlite3.connect(self.db_file, timeout=30, factory=ClosingConnection)
         connection.row_factory = sqlite3.Row
         return connection
 
