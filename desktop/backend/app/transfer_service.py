@@ -14,6 +14,7 @@ import os
 import random
 import re
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
@@ -30,8 +31,11 @@ from .pan115 import (
 )
 from .pan115_transfer import (
     classify_pan115_account_error,
+    is_pan115_risk_control_error,
     extract_115_links,
+    pan115_account_pace,
     PAN123_OFFLINE_USER_AGENT,
+    Pan115CooldownPending,
     Pan115TransferClient,
 )
 from .pan123 import (
@@ -184,6 +188,20 @@ PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS = _env_int(
 PAN115_DOWNLOAD_CONCURRENCY = _env_int(
     "TRANSFER_115_DOWNLOAD_CONCURRENCY", 2, min_value=1, max_value=3
 )
+# 取直链撞 115 风控（风控网页 404/操作频繁）时的账号级冷却：整批暂停
+# 该账号取直链，冷却后单路探活、连续风控指数延长。2026-12-22 实测
+# 风控期逐文件 8-60 秒重试只会把 5 次机会耗尽并延长风控，故默认
+# 首次冷却 2 分钟、翻倍至上限 15 分钟；单文件最多等 8 轮冷却，
+# 风控不计入文件失败次数，超限才按 transient 失败/换号。
+PAN115_DOWNLOAD_RISK_COOLDOWN_MS = _env_int(
+    "TRANSFER_115_DOWNLOAD_RISK_COOLDOWN_MS", 120_000, min_value=0, max_value=3_600_000
+)
+PAN115_DOWNLOAD_RISK_COOLDOWN_MAX_MS = _env_int(
+    "TRANSFER_115_DOWNLOAD_RISK_COOLDOWN_MAX_MS", 900_000, min_value=0, max_value=7_200_000
+)
+PAN115_DOWNLOAD_RISK_MAX_WAITS = _env_int(
+    "TRANSFER_115_DOWNLOAD_RISK_MAX_WAITS", 8, min_value=0, max_value=100
+)
 # 直链预检并发与抽检率（默认全检，保持旧行为；抽检率 <1 时按文件确定性抽样）
 PAN115_PROBE_CONCURRENCY = _env_int("TRANSFER_115_PROBE_CONCURRENCY", 3, min_value=1, max_value=8)
 # 预检 UA 与 115 客户端 UA 同步（单常量来源 pan115.USER_AGENT，当前 36.2.28）
@@ -293,6 +311,8 @@ class TransferService:
         # 「同时在 123 排队的离线任务」全局名额池：跨搬运任务共享（上限=后台"并发"配置）
         self._offline_slots_condition: Optional[asyncio.Condition] = None
         self._offline_slots_used = 0
+        # 离线名额 FIFO 排队令牌：避免单任务大量文件连续抢占饿死其他任务
+        self._offline_slot_waiters: "deque[Any]" = deque()
 
     def _get_offline_submit_semaphore(self) -> asyncio.Semaphore:
         if self._offline_submit_semaphore is None:
@@ -371,7 +391,7 @@ class TransferService:
             await asyncio.sleep(wait_ms / 1000)
         yield
 
-    async def try_acquire_offline_slot(self) -> bool:
+    async def try_acquire_offline_slot(self, waiter: Optional[Any] = None) -> bool:
         """尝试占一个「同时在 123 排队的离线任务」全局名额，抢不到立即返回 False。
 
         上限 = 后台"并发"配置（_max_offline_slots），跨搬运任务共享：123 的
@@ -379,13 +399,38 @@ class TransferService:
         绝不阻塞等待：等待循环一旦停在等名额上就没人在轮询落盘，在飞文件
         完成了也检测不到、名额永不释放，两个任务并发互抢会把彼此全部冻死。
         名额被抢走的任务每轮轮询重试 fill，释放或调大"并发"后自然继续补交。
+
+        公平性：传 waiter 令牌时按到达顺序 FIFO 排队，只有队首能拿名额；
+        不传 waiter 的旧调用只在无人排队时才能拿，保证不会插队。
         """
         limit = self._max_offline_slots(await self._get_transfer_config())
         async with self._get_offline_slots_condition():
-            if self._offline_slots_used < limit:
+            if waiter is not None:
+                if waiter not in self._offline_slot_waiters:
+                    self._offline_slot_waiters.append(waiter)
+                is_head = bool(self._offline_slot_waiters) and self._offline_slot_waiters[0] is waiter
+            else:
+                is_head = not self._offline_slot_waiters
+            if is_head and self._offline_slots_used < limit:
                 self._offline_slots_used += 1
+                if waiter is not None:
+                    try:
+                        self._offline_slot_waiters.remove(waiter)
+                    except ValueError:
+                        pass
                 return True
             return False
+
+    async def leave_offline_slot_queue(self, waiter: Optional[Any]) -> None:
+        """文件终态/取消/放弃等待名额时离队，让后面的等待者成为队首。"""
+        if waiter is None:
+            return
+        async with self._get_offline_slots_condition():
+            try:
+                self._offline_slot_waiters.remove(waiter)
+            except ValueError:
+                pass
+            self._get_offline_slots_condition().notify_all()
 
     async def release_offline_slot(self) -> None:
         async with self._get_offline_slots_condition():
@@ -1230,7 +1275,14 @@ class TransferService:
     def clear_account_cooldowns(self) -> List[str]:
         """手动解除所有账号的冷却停用（含 transient 降权），返回被解除的账号名。"""
         self._prune_account_state()
-        if not self._account_health and not self._account_transient_until:
+        if (
+            not self._account_health
+            and not self._account_transient_until
+            and not any(
+                _safe_float(b.get("riskUntilMs"), 0) > time.monotonic() * 1000
+                for b in self._pan115_account_buckets.values()
+            )
+        ):
             return []
         names = {
             health.get("name") or "未命名账号"
@@ -1242,6 +1294,9 @@ class TransferService:
                 names.add(str(stats["name"]))
         self._account_health.clear()
         self._account_transient_until.clear()
+        for bucket in self._pan115_account_buckets.values():
+            bucket["riskUntilMs"] = 0.0
+            bucket["riskStreak"] = 0
         return sorted(names)
 
     def _is_account_transient_demoted(self, account: Dict[str, str]) -> bool:
@@ -1769,6 +1824,7 @@ class TransferService:
         settings = _transfer_runtime_settings(await self._get_transfer_config())
         max_attempts = settings["downloadMaxAttempts"]
         retry_base_ms = settings["downloadRetryBaseMs"]
+        risk_max_waits = settings["downloadRiskMaxWaits"]
 
         async def _fetch_once(
             client: Pan115TransferClient, account: Optional[Dict[str, str]]
@@ -1791,13 +1847,21 @@ class TransferService:
                     _fetch(), timeout=PAN115_DOWNLOAD_ATTEMPT_TIMEOUT_MS / 1000
                 )
 
-            return await self._enqueue_pan115_download(_timed_fetch, account=account)
+            # wait_cooldown=False：账号处于风控冷却期时立即抛 Pan115CooldownPending，
+            # 不在提交位/信号量里空等，上层把文件 park 后先推进其他文件
+            return await self._enqueue_pan115_download(
+                _timed_fetch, account=account, wait_cooldown=False
+            )
 
         async def _attempt(
             client: Pan115TransferClient, account: Optional[Dict[str, str]]
         ) -> str:
             last_error = ""
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            # 风控等待预算跨 park 持久在文件上：重启/重新派发不会重置成 0 无限等
+            risk_waits = _safe_int(file.get("offlineRiskWaits"), 0, min_value=0)
+            while attempt < max_attempts:
+                attempt += 1
                 try:
                     download_url = await _fetch_once(client, account)
                     if not download_url:
@@ -1816,9 +1880,38 @@ class TransferService:
                     return download_url
                 except asyncio.CancelledError:
                     raise
+                except Pan115CooldownPending:
+                    # 账号级冷却：不原地等（旧行为会把提交位占住数小时），
+                    # 立即交回上层 park，冷却结束后再派发
+                    raise
                 except Exception as error:
                     last_error = str(error) or type(error).__name__
-                    # 重试口径与账号分类统一：只有 transient（限流/风控/网络超时/
+                    # 风控/限流是账号级信号：不计入文件失败次数，整批暂停
+                    # 该账号取直链冷却（闸门在 _enqueue_pan115_download），
+                    # 冷却后自动续跑；等满 risk_max_waits 轮才放弃换号/失败。
+                    # 预算按候选账号数放大（每号一份），持久在 file["offlineRiskWaits"]
+                    budget = max(1, int(risk_max_waits)) * max(1, len(candidates or [None]))
+                    if is_pan115_risk_control_error(error):
+                        if risk_waits >= budget:
+                            # 冷却轮次耗尽：直接放弃同账号（外层换号/失败），
+                            # 不再走普通重试继续撞风控
+                            break
+                        risk_waits += 1
+                        file["offlineRiskWaits"] = risk_waits  # type: ignore[typeddict-unknown-key]
+                        attempt -= 1
+                        cooldown_s = round(
+                            self._pan115_risk_cooldown_remaining_ms(account) / 1000
+                        )
+                        self._add_aggregated_task_log(
+                            task, "warn", "download-risk-cooldown",
+                            f"115 取直链触发风控，暂停该账号取直链冷却约 {cooldown_s} 秒后自动续跑"
+                            f"（不计失败次数，第 {risk_waits}/{budget} 轮）："
+                            f"{_display_path(file)}（{last_error}）",
+                        )
+                        # 下一轮 _enqueue(wait_cooldown=False) 会因冷却立即抛
+                        # Pan115CooldownPending 把文件交回上层 park，而非堵在这里
+                        continue
+                    # 重试口径与账号分类统一：只有 transient（网络超时/
                     # 直链预检 403/404 等）同账号重试；expired/share_gone/永久
                     # 错误立即失败，交给外层换号或终止
                     if classify_pan115_account_error(error) != "transient" or attempt >= max_attempts:
@@ -1840,6 +1933,8 @@ class TransferService:
         if not candidates:
             return await _attempt(pan115, pan115_account)
         last_error = ""
+        cooldown_candidates = 0
+        cooldown_min_remaining_ms = 0.0
         endpoint = "local_download_url" if _is_local_115_file(file) else "download_url"
         for index, candidate in enumerate(candidates):
             # 候选排序可能把主账号降权靠后，只有 cookie 与传入 client
@@ -1853,11 +1948,26 @@ class TransferService:
             )
             try:
                 download_url = await _attempt(client, candidate)
+                file.pop("offlineRiskWaits", None)
                 self._mark_account_healthy(candidate)
                 self._record_account_result(candidate, ok=True, endpoint=endpoint)
                 return download_url
             except asyncio.CancelledError:
                 raise
+            except Pan115CooldownPending as cooldown:
+                # 该账号冷却中：不算失败、不换号直接跳过，试下一个健康账号；
+                # 全部候选都在冷却则抛给上层 park，冷却结束后自动续跑
+                cooldown_candidates += 1
+                remaining = float(cooldown.retry_after_ms or 0)
+                if remaining > 0 and (cooldown_min_remaining_ms <= 0 or remaining < cooldown_min_remaining_ms):
+                    cooldown_min_remaining_ms = remaining
+                last_error = str(cooldown) or "115 账号取直链冷却中"
+                self._add_aggregated_task_log(
+                    task, "warn", "download-risk-park",
+                    f"115 账号取直链冷却中（约 {round(remaining / 1000)} 秒），先跳过该账号继续其他文件："
+                    f"{_display_path(file)}",
+                )
+                continue
             except Exception as error:
                 last_error = str(error)
                 classification = classify_pan115_account_error(error)
@@ -1888,45 +1998,112 @@ class TransferService:
             finally:
                 if own_client:
                     await _close_quietly(client, "115 取直链 client")
+        if cooldown_candidates and cooldown_candidates >= len(candidates):
+            raise Pan115CooldownPending(
+                cooldown_min_remaining_ms or 1000.0,
+                f"115 账号取直链冷却中（约 {round((cooldown_min_remaining_ms or 1000.0) / 1000)} 秒）",
+            )
         raise RuntimeError(last_error or "115 未返回文件直链")
 
-    async def _enqueue_pan115_download(
-        self,
-        job: Callable[[], Coroutine[Any, Any, Any]],
-        account: Optional[Dict[str, str]] = None,
-    ) -> Any:
-        """115 请求按账号令牌桶 + 全局并发闸。
-
-        同账号串行且两次开始至少隔 downloadMinIntervalMs；不同账号在
-        全局并发（downloadConcurrency，默认 2、上限 3）内并行。无账号
-        信息的调用归入全局桶，仍串行限速。
-        取消隔离：等待者/执行者被取消只影响自己，锁与信号量正常释放；
-        旧链式 future 实现取消后一个会连带取消前一个正在跑的任务。
-        """
-        settings = _transfer_runtime_settings(await self._get_transfer_config())
-        min_interval_ms = settings["downloadMinIntervalMs"]
+    def _pan115_bucket(self, account: Optional[Dict[str, str]]) -> Dict[str, Any]:
         bucket_key = (
             self._account_fingerprint(str(account.get("cookie") or ""))
             if account and account.get("cookie")
             else "__global__"
         )
-        now_ms = time.monotonic() * 1000
         bucket = self._pan115_account_buckets.get(bucket_key)
         if bucket is None:
-            bucket = {"lock": asyncio.Lock(), "lastStartMs": 0.0, "lastUsedMs": now_ms}
+            bucket = {
+                "lock": asyncio.Lock(),
+                "lastStartMs": 0.0,
+                "lastUsedMs": time.monotonic() * 1000,
+                "riskUntilMs": 0.0,
+                "riskStreak": 0,
+            }
             self._pan115_account_buckets[bucket_key] = bucket
-        bucket["lastUsedMs"] = now_ms
+        return bucket
+
+    def _pan115_risk_cooldown_remaining_ms(
+        self, account: Optional[Dict[str, str]]
+    ) -> float:
+        bucket = self._pan115_bucket(account)
+        return max(0.0, _safe_float(bucket.get("riskUntilMs"), 0) - time.monotonic() * 1000)
+
+    def _trigger_pan115_risk_cooldown(
+        self, account: Optional[Dict[str, str]], settings: Dict[str, Any]
+    ) -> float:
+        """风控命中：账号级冷却指数延长（2 分钟起、翻倍、上限 15 分钟，
+        均可配），带抖动避免多任务同刻齐射探活。返回冷却毫秒。"""
+        bucket = self._pan115_bucket(account)
+        streak = int(bucket.get("riskStreak") or 0) + 1
+        bucket["riskStreak"] = streak
+        base_ms = settings["downloadRiskCooldownMs"]
+        max_ms = max(base_ms, settings["downloadRiskCooldownMaxMs"])
+        cooldown_ms = min(base_ms * (2 ** min(streak - 1, 10)), max_ms)
+        cooldown_ms = int(cooldown_ms * (1 + random.uniform(0, 0.2)))
+        bucket["riskUntilMs"] = time.monotonic() * 1000 + cooldown_ms
+        return float(cooldown_ms)
+
+    async def _enqueue_pan115_download(
+        self,
+        job: Callable[[], Coroutine[Any, Any, Any]],
+        account: Optional[Dict[str, str]] = None,
+        wait_cooldown: bool = True,
+    ) -> Any:
+        """115 请求按账号令牌桶 + 全局并发闸 + 风控冷却闸。
+
+        同账号串行且两次开始至少隔 downloadMinIntervalMs；不同账号在
+        全局并发（downloadConcurrency，默认 2、上限 3）内并行。无账号
+        信息的调用归入全局桶，仍串行限速。
+        风控冷却期内该账号所有取直链整批暂停（不占全局并发闸，其他
+        账号不受影响）；冷却后单路探活，成功清零连击，恢复初期按
+        连击数放大请求间隔渐进恢复，连续风控则冷却翻倍。
+        wait_cooldown=True（默认，删源/清理空目录等旧调用）：冷却期内原地
+        等待；wait_cooldown=False（取直链）：冷却期内立即抛
+        Pan115CooldownPending，由调用方 park 文件、先推进其他文件，避免
+        单个文件在冷却期占着提交位/并发闸。
+        节拍同时接入 pan115_account_pace：与枚举/分享列目录共用同账号
+        进程级节拍闸（见 pan115_transfer），列目录与取直链不叠加突发。
+        取消隔离：等待者/执行者被取消只影响自己，锁与信号量正常释放；
+        旧链式 future 实现取消后一个会连带取消前一个正在跑的任务。
+        """
+        settings = _transfer_runtime_settings(await self._get_transfer_config())
+        min_interval_ms = settings["downloadMinIntervalMs"]
+        bucket = self._pan115_bucket(account)
+        bucket["lastUsedMs"] = time.monotonic() * 1000
         self._prune_download_buckets()
+        cookie = str(account.get("cookie") or "") if account else ""
         # 先占账号锁再占全局闸：同账号排队者不占全局名额，
-        # 不同账号仍可并行；锁序固定（账号->全局）无死锁
+        # 不同账号仍可并行；锁序固定（账号->全局）无死锁。
+        # 风控冷却等待在占全局闸之前，暂停期间不堵其他账号。
         async with bucket["lock"]:
+            while True:
+                remaining_ms = _safe_float(bucket.get("riskUntilMs"), 0) - time.monotonic() * 1000
+                if remaining_ms <= 0:
+                    break
+                if not wait_cooldown:
+                    raise Pan115CooldownPending(remaining_ms)
+                await _delay(int(min(remaining_ms, 5000)))
             async with self._get_pan115_download_semaphore():
-                wait_ms = min_interval_ms - (time.monotonic() * 1000 - bucket["lastStartMs"])
-                if bucket["lastStartMs"] and wait_ms > 0:
-                    await _delay(int(wait_ms))
+                streak = int(bucket.get("riskStreak") or 0)
+                # 冷却后慢启动：连击未清零前请求间隔按 (1+连击) 倍放大，
+                # 上限 15 秒；一次成功即清零恢复正常速度
+                effective_interval_ms = min(
+                    min_interval_ms * (1 + streak), max(min_interval_ms, 15_000)
+                ) if streak else min_interval_ms
+                # 账号级共享节拍（与枚举/删源共用 last_at+lock，进程级）
+                await pan115_account_pace(cookie, effective_interval_ms)
                 bucket["lastStartMs"] = time.monotonic() * 1000
                 bucket["lastUsedMs"] = bucket["lastStartMs"]
-                return await job()
+                try:
+                    result = await job()
+                except Exception as error:
+                    if is_pan115_risk_control_error(error):
+                        self._trigger_pan115_risk_cooldown(account, settings)
+                    raise
+                bucket["riskStreak"] = 0
+                bucket["riskUntilMs"] = 0.0
+                return result
 
     def _prune_download_buckets(self) -> None:
         if len(self._pan115_account_buckets) <= 64:
@@ -2379,6 +2556,26 @@ class TransferService:
             self._last_save_ms.pop(str(task["id"]), None)
         return True
 
+    async def _save_file_checkpoints(
+        self, task: Dict[str, Any], files: List[Dict[str, Any]]
+    ) -> bool:
+        """关键节点（提交意图/离线 taskId/重提）增量落库：只 UPSERT 涉及的单个
+        文件，避免 1 万文件任务每次提交都全量 json.dumps + 重写 blob。"""
+        if task["id"] in self._deleted_task_ids:
+            return False
+        saver = getattr(self._store, "save_transfer_file_checkpoints", None)
+        if saver is None:
+            return await self._save_transfer_task(task, force=True)
+        keyed = [(_file_key(f), f) for f in files if isinstance(f, dict)]
+        if not keyed:
+            return True
+        try:
+            saver(str(task["id"]), keyed)
+        except Exception as error:
+            logger.warning("单文件 checkpoint 落库失败，退回全量保存：%s", format_error(error))
+            return await self._save_transfer_task(task, force=True)
+        return True
+
     async def _discard_finished_task_record(self, task: Dict[str, Any]) -> None:
         # 只清理成功任务记录；失败/部分失败必须保留，否则后台 requeue 找不到
         # 任务、断点恢复信息也全丢
@@ -2658,6 +2855,15 @@ def _transfer_runtime_settings(config: Optional[Dict[str, Any]] = None) -> Dict[
         ),
         "downloadConcurrency": _int(
             "downloadConcurrency", PAN115_DOWNLOAD_CONCURRENCY, 1, 3
+        ),
+        "downloadRiskCooldownMs": _int(
+            "downloadRiskCooldownMs", PAN115_DOWNLOAD_RISK_COOLDOWN_MS, 0, 3_600_000
+        ),
+        "downloadRiskCooldownMaxMs": _int(
+            "downloadRiskCooldownMaxMs", PAN115_DOWNLOAD_RISK_COOLDOWN_MAX_MS, 0, 7_200_000
+        ),
+        "downloadRiskMaxWaits": _int(
+            "downloadRiskMaxWaits", PAN115_DOWNLOAD_RISK_MAX_WAITS, 0, 100
         ),
         "probeConcurrency": _int("probeConcurrency", PAN115_PROBE_CONCURRENCY, 1, 8),
         "probeSampleRate": _safe_float(

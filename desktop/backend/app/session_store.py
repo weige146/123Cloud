@@ -8,7 +8,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .defaults import DEFAULT_SUBMISSION_CONFIG, DEFAULT_USER_CHANNELS, DEFAULT_USER_ROUTING
 
@@ -576,6 +576,11 @@ class SessionStore:
         logs_json = json.dumps(logs, ensure_ascii=False) if isinstance(logs, list) else None
         notice_ids_json = json.dumps(notice_ids, ensure_ascii=False) if isinstance(notice_ids, list) else None
         with self._connect() as connection:
+            if files_json is not None:
+                # 全量 blob 已包含最新文件状态：清掉旧的增量 checkpoint（同事务原子）
+                connection.execute(
+                    "DELETE FROM transfer_file_checkpoints WHERE task_id = ?", (task_id,)
+                )
             connection.execute(
                 """
                 INSERT INTO transfer_tasks(
@@ -645,15 +650,90 @@ class SessionStore:
                 ),
             )
 
+    def save_transfer_file_checkpoints(
+        self, task_id: str, items: List[Tuple[str, Dict[str, Any]]]
+    ) -> None:
+        """单文件关键状态增量写入（一次事务 executemany，O(涉及文件数)）。"""
+        if not items:
+            return
+        self._ensure_initialized()
+        now = utc_now_iso()
+        rows = [
+            (str(task_id), str(key), json.dumps(file, ensure_ascii=False), now)
+            for key, file in items
+            if isinstance(file, dict)
+        ]
+        if not rows:
+            return
+        with self._connect() as connection:
+            connection.executemany(
+                """
+                INSERT INTO transfer_file_checkpoints(task_id, file_key, file_json, updated_at)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(task_id, file_key) DO UPDATE SET
+                  file_json = excluded.file_json,
+                  updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+
+    def _overlay_file_checkpoints(
+        self, connection: sqlite3.Connection, task: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """把未合并进全量 blob 的单文件 checkpoint 叠回 task["files"]。"""
+        task_id = str(task.get("id") or "")
+        files = task.get("files")
+        if not task_id or not isinstance(files, list):
+            return task
+        rows = connection.execute(
+            "SELECT file_key, file_json FROM transfer_file_checkpoints WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
+        if not rows:
+            return task
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            try:
+                data = json.loads(row["file_json"])
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                by_key[str(row["file_key"])] = data
+        if not by_key:
+            return task
+        from .transfer_pipeline import _file_key
+
+        merged: List[Any] = []
+        for file in files:
+            if isinstance(file, dict):
+                key = _file_key(file)
+                replacement = by_key.get(key)
+                if replacement is not None:
+                    merged.append(replacement)
+                    continue
+            merged.append(file)
+        task["files"] = merged
+        # 同步 totalFiles/doneFiles，避免 checkpoint 里刚落地的终态在列表里口径滞后
+        done = sum(1 for f in merged if isinstance(f, dict) and f.get("status") in ("success", "skipped"))
+        task["totalFiles"] = len([f for f in merged if isinstance(f, dict)]) or int(task.get("totalFiles") or 0)
+        task["doneFiles"] = done
+        return task
+
     def get_transfer_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM transfer_tasks WHERE id = ?", (task_id,)).fetchone()
-        return transfer_task_from_row(row) if row else None
+            if not row:
+                return None
+            task = transfer_task_from_row(row)
+            return self._overlay_file_checkpoints(connection, task) if task else None
 
     def delete_transfer_task(self, task_id: str) -> bool:
         self._ensure_initialized()
         with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM transfer_file_checkpoints WHERE task_id = ?", (task_id,)
+            )
             cursor = connection.execute("DELETE FROM transfer_tasks WHERE id = ?", (task_id,))
         return cursor.rowcount > 0
 
@@ -664,7 +744,11 @@ class SessionStore:
             rows = connection.execute(
                 "SELECT * FROM transfer_tasks ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
-        return [transfer_task_from_row(row) for row in rows]
+            tasks = [transfer_task_from_row(row) for row in rows]
+            return [
+                self._overlay_file_checkpoints(connection, task) if task else task
+                for task in tasks
+            ]
 
     def next_queued_transfer_task(self, kind: str = "", exclude_kind: str = "") -> Optional[Dict[str, Any]]:
         self._ensure_initialized()
@@ -683,7 +767,10 @@ class SessionStore:
                 row = connection.execute(
                     "SELECT * FROM transfer_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1"
                 ).fetchone()
-        return transfer_task_from_row(row) if row else None
+            if not row:
+                return None
+            task = transfer_task_from_row(row)
+            return self._overlay_file_checkpoints(connection, task) if task else None
 
     def reset_running_transfer_tasks(self) -> int:
         self._ensure_initialized()
@@ -697,6 +784,15 @@ class SessionStore:
                 files = json_value(row["files_json"], [])
                 if not isinstance(files, list):
                     files = []
+                # 先叠加尚未合并进 blob 的单文件 checkpoint（离线提交意图/taskId 等），
+                # 再重置 running→pending，保证重启恢复能看到最新关键状态
+                try:
+                    overlay_task = self._overlay_file_checkpoints(
+                        connection, {"id": str(row["id"]), "files": files}
+                    )
+                    files = overlay_task.get("files") if isinstance(overlay_task.get("files"), list) else files
+                except Exception:
+                    pass
                 reset_files = []
                 for file in files:
                     if isinstance(file, dict) and file.get("status") == "running":
@@ -729,6 +825,9 @@ class SessionStore:
                         json.dumps(logs, ensure_ascii=False),
                         row["id"],
                     ),
+                )
+                connection.execute(
+                    "DELETE FROM transfer_file_checkpoints WHERE task_id = ?", (row["id"],)
                 )
                 changed += 1
             cursor = connection.execute(
@@ -909,6 +1008,20 @@ class SessionStore:
                 self._ensure_column(connection, "transfer_tasks", "remote_task_id", "INTEGER")
                 self._ensure_column(connection, "transfer_tasks", "target_dir_id", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(connection, "transfer_tasks", "share_owner_user_id", "INTEGER")
+                # 单文件关键状态增量落库：离线提交/taskId 记录/重提等关键节点只
+                # UPSERT 涉及的那几个文件（O(1)），不再整任务全量 JSON 重写；
+                # 全量 save_transfer_task 写入时同事务清空本表，读取时 overlay。
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS transfer_file_checkpoints (
+                      task_id TEXT NOT NULL,
+                      file_key TEXT NOT NULL,
+                      file_json TEXT NOT NULL,
+                      updated_at TEXT NOT NULL,
+                      PRIMARY KEY(task_id, file_key)
+                    )
+                    """
+                )
                 if not self._read_kv_value(TRANSFER_HASHES_RESET_KEY):
                     # 一次性重置：切换 token 模式后旧学习数据作废，清空重建、重新积累
                     connection.execute("DROP TABLE IF EXISTS transfer_hashes")

@@ -9,7 +9,8 @@ import os
 import random
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, TypedDict
+from contextlib import asynccontextmanager
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
 
 import httpx
 from urllib.parse import parse_qs, quote, urlparse, urlencode
@@ -65,6 +66,61 @@ PAN115_SHARE_LIST_RETRY_BASE_MS = _env_int("PAN115_SHARE_LIST_RETRY_BASE_MS", 20
 PAN115_MAX_LIST_PAGES = 5000
 PAN115_MAX_DIR_DEPTH = 64
 PAN115_DIR_CONCURRENCY = 3
+# 本地盘扁平枚举（服务端递归一次列全子树，参考 p115 iter_files：cur=0 + 大页 + count 分页）
+PAN115_LOCAL_FLAT_PAGE_SIZE = _env_int("PAN115_LOCAL_FLAT_PAGE_SIZE", 10000, 100, 10000)
+# 扁平响应里文件夹条目上限保护：超大目录只做回退保护，不无限建 dir_map
+PAN115_LOCAL_FLAT_MAX_DIRS = _env_int("PAN115_LOCAL_FLAT_MAX_DIRS", 200000, 1000, 1000000)
+# 所有 115 列表类请求的进程级并发上限：多任务同时枚举时不叠加突发
+PAN115_ENUM_GLOBAL_CONCURRENCY = _env_int("PAN115_ENUM_GLOBAL_CONCURRENCY", 2, 1, 4)
+
+
+class Pan115CooldownPending(RuntimeError):
+    """115 账号处于风控冷却期：不原地等待，交回上层把文件退回排队稍后再取链。
+
+    账号级冷却闸/慢启动/连击清零仍由 TransferService._enqueue_pan115_download
+    维护，这里只负责“冷却期间不占着提交位/不堵其他文件”。
+    """
+
+    def __init__(self, retry_after_ms: float, message: str = "115 账号取直链冷却中") -> None:
+        super().__init__(message)
+        self.retry_after_ms = max(0.0, float(retry_after_ms or 0.0))
+
+
+# 进程级共享 115 请求节拍状态（按 cookie 指纹，跨 client 实例/跨模块共用）：
+# 枚举列表、取直链、删源、清理都必须经过同一把节拍闸，避免同账号并发突发。
+_THROTTLE_STATES: Dict[str, Dict[str, Any]] = {}
+_MAX_TRACKED_ACCOUNTS = 256
+_ENUM_GATE_STATE: Dict[str, Any] = {"loop_id": 0, "sem": None}
+
+
+@asynccontextmanager
+async def pan115_enum_gate():
+    """全进程 115 列表类请求并发闸（每事件循环独立 Semaphore）。"""
+    loop_id = id(asyncio.get_running_loop())
+    if _ENUM_GATE_STATE.get("loop_id") != loop_id or _ENUM_GATE_STATE.get("sem") is None:
+        _ENUM_GATE_STATE["loop_id"] = loop_id
+        _ENUM_GATE_STATE["sem"] = asyncio.Semaphore(PAN115_ENUM_GLOBAL_CONCURRENCY)
+    sem = _ENUM_GATE_STATE["sem"]
+    async with sem:
+        yield
+
+
+async def pan115_account_pace(cookie: str, interval_ms: int) -> None:
+    """账号级 115 请求节拍：同一 cookie 的任意 115 请求（枚举/取链/删源/清理）
+    串行且相邻两次开始至少隔 interval_ms（持锁睡眠，先到先得）。
+
+    节流状态按 cookie 指纹进程级共享并用 Lock 串行，多任务/多 client 实例
+    不会各自算 elapsed 同时放行。
+    """
+    interval_ms = max(0, int(interval_ms or 0))
+    if interval_ms <= 0:
+        return
+    state = pan115_throttle_state(cookie)
+    async with state["lock"]:
+        wait_ms = interval_ms - (time.monotonic() - state["last_at"]) * 1000
+        if wait_ms > 0:
+            await asyncio.sleep(wait_ms / 1000)
+        state["last_at"] = time.monotonic()
 
 _G_KEY_L = bytes([0x78, 0x06, 0xAD, 0x4C, 0x33, 0x86, 0x5D, 0x18, 0x4C, 0x01, 0x3F, 0x46])
 _RSA_RAND_KEY = bytes(16)
@@ -310,7 +366,14 @@ class Pan115TransferClient:
         exclude_cids: Optional[Iterable[str]] = None,
         on_file: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
-        """遍历 115 本地盘目录。传 on_file 时逐个文件回调（边发现边搬）。"""
+        """遍历 115 本地盘目录。传 on_file 时逐个文件回调（边发现边搬）。
+
+        枚举统一走「扁平枚举」（服务端 cur=0 递归子树 + 大页 offset 分页 +
+        count 终止/漂移检测，参考 p115 iter_files 的调用方式）：一个目录
+        1~N 次请求拿完整子树，不再逐目录递归，深目录也不会放大请求数。
+        排除后缀/排除目录在枚举期剪枝，早于取直链/秒传/离线提交。
+        目录存在且枚举成功但 0 个可搬运文件时返回 0 文件（由上层按空目录正常完成）。
+        """
         if not self._cookie.strip():
             raise ValueError("请先配置 115 Cookie")
 
@@ -320,98 +383,219 @@ class Pan115TransferClient:
         skipped_cids = {str(value).strip() for value in (exclude_cids or []) if str(value).strip()}
         files: List[TransferFile] = []
         dir_map: Dict[str, Dict[str, Any]] = {}
-        visited_dirs: Set[str] = set()
         seen_file_ids: Set[str] = set()
-        list_sem = asyncio.Semaphore(PAN115_DIR_CONCURRENCY)
         emit_lock = asyncio.Lock()
 
-        async def visit(dir_id: str, path: List[str], parent_dir_id: str, depth: int = 0) -> None:
-            if depth > PAN115_MAX_DIR_DEPTH:
-                raise ValueError(f"115 本地盘目录深度超过 {PAN115_MAX_DIR_DEPTH} 层，疑似目录成环，已停止遍历")
-            if str(dir_id) in skipped_cids or str(dir_id) in visited_dirs:
-                return
-            visited_dirs.add(str(dir_id))
-            dir_map[str(dir_id)] = {
-                "cid": str(dir_id),
-                "parentCid": str(parent_dir_id),
-                "name": path[-1] if path else "",
-                "path": path,
-            }
-            offset = 0
-            page_signatures: Set[Any] = set()
-            for _page_no in range(PAN115_MAX_LIST_PAGES):
-                async with list_sem:
-                    page = await self.list_local_dir(dir_id, 1000, offset)
-                items = _local_list_items(page)
-                signature = tuple(
-                    str(item.get("cid") or item.get("fid") or item.get("file_id") or item.get("n") or "")
-                    for item in items
-                )
-                if signature and signature in page_signatures:
-                    raise ValueError("115 本地盘列表分页重复（服务端未推进 offset），已停止遍历以免无限循环")
-                page_signatures.add(signature)
-                child_dirs: List[Any] = []
-                for item in items:
-                    name = _local_item_name(item)
-                    if not name:
-                        continue
-                    if _local_item_is_dir(item):
-                        child_dir_id = _local_item_dir_id(item)
-                        if child_dir_id and child_dir_id not in visited_dirs and child_dir_id not in skipped_cids:
-                            child_dirs.append((child_dir_id, [*path, name]))
-                        continue
-                    if suffixes and _file_suffix(name) in suffixes:
-                        continue
-                    file_id = _local_item_file_id(item)
-                    if not file_id or file_id in seen_file_ids:
-                        continue
-                    seen_file_ids.add(file_id)
-                    file: TransferFile = {
-                        "id": file_id,
-                        "name": name,
-                        "size": _int_value(
-                            item.get("s")
-                            or item.get("fs")
-                            or item.get("file_size")
-                            or item.get("size")
-                            or 0
-                        ),
-                        "sha1": _local_item_sha1(item) or None,
-                        "path": path,
-                        "status": "pending",
-                        "parentDirId": dir_id,
-                    }
-                    pick_code = _local_item_pickcode(item)
-                    if pick_code:
-                        file["pickCode"] = pick_code  # type: ignore[typeddict-unknown-key]
-                    file["sourceType"] = "115_local"  # type: ignore[typeddict-unknown-key]
-                    file["localFileId"] = file_id  # type: ignore[typeddict-unknown-key]
-                    async with emit_lock:
-                        if on_file is not None:
-                            await on_file(file)
-                        else:
-                            files.append(file)
-                if child_dirs:
-                    await _gather_children(
-                        [visit(cid, cpath, dir_id, depth + 1) for cid, cpath in child_dirs]
-                    )
-                offset += len(items)
-                if len(items) < 1000:
-                    break
-                count = _local_list_count(page, 0)
-                if count and offset == count:
-                    break
-            else:
-                raise ValueError(f"115 本地盘列表分页超过 {PAN115_MAX_LIST_PAGES} 页，已停止遍历")
+        async def emit_file(file: TransferFile) -> None:
+            async with emit_lock:
+                if on_file is not None:
+                    await on_file(file)
+                else:
+                    files.append(file)
 
-        await visit(root_cid, [], "")
+        flat_meta = await self._collect_local_flat(
+            root_cid, suffixes, skipped_cids, emit_file, dir_map, seen_file_ids
+        )
+        flat_pages = int(flat_meta.get("pages") or 0)
+        flat_files = int(flat_meta.get("files") or 0)
+        logger.info(
+            "115 本地盘扁平枚举完成：%s，%s 页，%s 个目录，%s 个文件",
+            normalized_path, flat_pages, max(0, len(dir_map) - 1), flat_files,
+        )
         return {
             "title": _local_path_title(normalized_path),
             "local_path": normalized_path,
             "root_cid": root_cid,
             "files": files,
             "dir_map": dir_map,
+            "strategy": "flat",
+            "pages": flat_pages,
         }
+
+    async def _collect_local_flat(
+        self,
+        root_cid: str,
+        suffixes: Set[str],
+        skipped_cids: Set[str],
+        emit_file: Callable[[TransferFile], Awaitable[None]],
+        dir_map: Dict[str, Dict[str, Any]],
+        seen_file_ids: Set[str],
+    ) -> Dict[str, Any]:
+        """扁平枚举（cur=0 服务端递归）实现，流式产出全部文件与目录映射。
+
+        返回 {"pages": n, "files": m}；分页重复/超过安全上限/接口错误直接抛错，
+        由上层标为任务失败，不再回退逐目录递归。
+        """
+        from collections import deque
+
+        root = str(root_cid)
+        page_size = PAN115_LOCAL_FLAT_PAGE_SIZE
+
+        dir_nodes: Dict[str, Tuple[str, str]] = {root: ("", "")}
+        folder_children: Dict[str, List[str]] = {}
+        paths: Dict[str, List[str]] = {root: []}
+        resolved_dirs: Set[str] = {root}
+        unexpanded_dirs: deque = deque([root])
+        expand_queued: Set[str] = {root}
+        # 每个父目录已展开到 folder_children 的第几个子目录：子目录条目晚到（父目录
+        # 已在更早的页展开过）时只增量展开新增部分，不整表重扫
+        expanded_upto: Dict[str, int] = {}
+        # 被排除目录的子孙目录 cid（整棵子树剪枝，文件静默跳过不刷未解析告警）
+        excluded_descendants: Set[str] = set()
+        pending_by_dir: Dict[str, List[TransferFile]] = {}
+        emitted = 0
+
+        def schedule_expand(cid: str) -> None:
+            if cid in resolved_dirs and cid not in expand_queued:
+                expand_queued.add(cid)
+                unexpanded_dirs.append(cid)
+
+        def drain() -> None:
+            # 1) 展开所有已确定路径、但尚未展开子目录的目录（子目录条目可能晚于文件
+            #    甚至晚于父目录条目所在页到达：晚到的子目录会让父目录重新入队）
+            while unexpanded_dirs:
+                cid = unexpanded_dirs.popleft()
+                expand_queued.discard(cid)
+                children = folder_children.get(cid, [])
+                start = expanded_upto.get(cid, 0)
+                for child in children[start:]:
+                    if child in skipped_cids or child in resolved_dirs:
+                        continue
+                    name = (dir_nodes.get(child) or ("", ""))[0]
+                    paths[child] = [*paths[cid], name]
+                    resolved_dirs.add(child)
+                    dir_map.setdefault(
+                        child,
+                        {
+                            "cid": child,
+                            "parentCid": (dir_nodes.get(child) or ("", ""))[1],
+                            "name": name,
+                            "path": list(paths[child]),
+                        },
+                    )
+                    schedule_expand(child)
+                expanded_upto[cid] = len(children)
+            # 2) 父目录路径已确定的文件全部就绪（按页增量产出，不攒全量）
+            for cid in list(pending_by_dir.keys()):
+                if cid not in resolved_dirs:
+                    continue
+                for file in pending_by_dir.pop(cid) or []:
+                    file["path"] = list(paths[cid])
+                    pending_by_dir_ready.append(file)
+
+        pending_by_dir_ready: List[TransferFile] = []
+
+        def register_dir(cid: str, name: str, pid: str) -> None:
+            if not cid or cid == root or cid in skipped_cids:
+                return
+            if pid in skipped_cids or pid in excluded_descendants:
+                excluded_descendants.add(cid)
+                return  # 被排除目录的子树整体剪枝
+            if cid in dir_nodes:
+                return
+            if len(dir_nodes) >= PAN115_LOCAL_FLAT_MAX_DIRS:
+                raise ValueError(f"115 本地盘扁平枚举文件夹数超过 {PAN115_LOCAL_FLAT_MAX_DIRS} 上限，已停止")
+            dir_nodes[cid] = (name, pid)
+            if pid:
+                folder_children.setdefault(pid, []).append(cid)
+                schedule_expand(pid)  # 父目录可能早已展开过，晚到的子目录要重新入队
+
+        dir_map[root] = {"cid": root, "parentCid": "", "name": "", "path": []}
+        offset = 0
+        total_count: Optional[int] = None
+        pages = 0
+        page_signatures: Set[Any] = set()
+        max_pages = min(PAN115_MAX_LIST_PAGES, max(1, (PAN115_LOCAL_FLAT_MAX_DIRS // max(1, page_size)) + 200))
+        while pages < max_pages:
+            page = await self.list_local_dir_flat(root, page_size, offset)
+            pages += 1
+            items = _local_list_items(page)
+            if not items:
+                break
+            signature = tuple(_local_item_signature(item) for item in items) + (len(items),)
+            if signature in page_signatures:
+                raise ValueError("115 本地盘扁平列表分页重复（服务端未推进 offset），已停止遍历以免无限循环")
+            page_signatures.add(signature)
+            new_count = _local_list_count(page, -1)
+            if new_count >= 0:
+                if total_count is None:
+                    total_count = new_count
+                elif new_count != total_count:
+                    # count 漂移：只放大不缩小地更新并告警（参考 p115）。
+                    # 若并发删除导致 count 调小，直接把截止线拉到 offset 之前会提前停、
+                    # 漏掉后面的真实条目；保持旧上限继续翻页，由短页/空页兜底终止。
+                    logger.warning(
+                        "115 本地盘扁平枚举 count 漂移：%s -> %s（offset=%s）", total_count, new_count, offset
+                    )
+                    total_count = max(total_count, new_count)
+            for item in items:
+                name = _local_item_name(item)
+                if not name:
+                    continue
+                if _local_item_is_dir(item):
+                    child_cid = _local_item_dir_id(item)
+                    if not child_cid or child_cid == root:
+                        continue
+                    pid = str(item.get("pid") or item.get("parent_id") or "").strip()
+                    register_dir(child_cid, name, pid)
+                    continue
+                parent = str(item.get("cid") or item.get("parent_id") or item.get("pid") or "").strip()
+                if parent in skipped_cids or parent in excluded_descendants:
+                    continue
+                # 排除规则在枚举期剪枝：早于秒传/取直链/离线提交
+                if suffixes and _file_suffix(name) in suffixes:
+                    continue
+                file_id = _local_item_file_id(item)
+                if not file_id or file_id in seen_file_ids:
+                    continue
+                seen_file_ids.add(file_id)
+                file: TransferFile = {
+                    "id": file_id,
+                    "name": name,
+                    "size": _int_value(
+                        item.get("s")
+                        or item.get("fs")
+                        or item.get("file_size")
+                        or item.get("size")
+                        or 0
+                    ),
+                    "sha1": _local_item_sha1(item) or None,
+                    "path": [],
+                    "status": "pending",
+                    "parentDirId": parent or root,
+                }
+                pick_code = _local_item_pickcode(item)
+                if pick_code:
+                    file["pickCode"] = pick_code  # type: ignore[typeddict-unknown-key]
+                file["sourceType"] = "115_local"  # type: ignore[typeddict-unknown-key]
+                file["localFileId"] = file_id  # type: ignore[typeddict-unknown-key]
+                pending_by_dir.setdefault(parent or root, []).append(file)
+            drain()
+            for ready in pending_by_dir_ready:
+                emitted += 1
+                await emit_file(ready)
+            pending_by_dir_ready.clear()
+            offset += len(items)
+            # 终止判定：只有“短页 + 已到 count（或无 count）”才算结束。
+            # 满页即使 offset 已等于 count 也再翻一页：count 少报/漂移时不会漏掉尾部条目，
+            # 下一页为空会在循环开头 break；count 准确时短页已直接命中，不多发请求。
+            if len(items) < page_size and (total_count is None or offset >= total_count):
+                break
+        else:
+            raise ValueError(f"115 本地盘扁平列表分页超过上限 {max_pages} 页，已停止遍历")
+
+        drain()
+        for ready in pending_by_dir_ready:
+            emitted += 1
+            await emit_file(ready)
+        pending_by_dir_ready.clear()
+
+        unresolved = [cid for cid in pending_by_dir if cid not in paths]
+        if unresolved:
+            # 孤儿文件（父目录条目缺失/成环）：只告警，不阻塞已解析文件
+            logger.warning("115 本地盘扁平枚举有 %s 个目录的父子关系未解析，相关文件未入队", len(unresolved))
+
+        return {"pages": pages, "files": emitted}
 
     async def get_local_dir_id(self, path_115: str) -> str:
         normalized_path = _normalize_115_local_path(path_115)
@@ -431,22 +615,26 @@ class Pan115TransferClient:
         return str(file_id)
 
     async def list_local_dir(self, dir_id: str, limit: int, offset: int) -> Dict[str, Any]:
-        # 本地盘列表同样走共享节流：此前只有分享列表节流，本地遍历连发易触发风控
-        await self._throttle_share_list()
-        return await self._request_json(
-            _LOCAL_FILES_URL,
-            "115 本地盘列表",
-            params={
-                "aid": "1",
-                "cid": str(dir_id or "0"),
-                "limit": str(limit),
-                "offset": str(offset),
-                "show_dir": "1",
-                "count_folders": "1",
-                "record_open_time": "1",
-                "format": "json",
-            },
-        )
+        # 本地盘列表走共享节拍（_request_json 内）+ 全局枚举并发闸
+        async with pan115_enum_gate():
+            return await self._request_json(
+                _LOCAL_FILES_URL,
+                "115 本地盘列表",
+                params=_local_list_params(dir_id, limit, offset),
+            )
+
+    async def list_local_dir_flat(self, dir_id: str, limit: int, offset: int) -> Dict[str, Any]:
+        """本地盘扁平递归列举（服务端 cur=0 递归子树，一次分页拿整个子树）。
+
+        参数与 p115.iter_files 对齐：cur=0（不限当前目录）、type=0(全部，
+        含文件夹，用于还原相对路径)、show_dir=1、count_folders=1、大页。
+        """
+        async with pan115_enum_gate():
+            return await self._request_json(
+                _LOCAL_FILES_URL,
+                "115 本地盘列表(扁平)",
+                params=_local_list_params(dir_id, limit, offset, recursive=True),
+            )
 
     async def get_local_download_url(self, pick_code: str) -> str:
         pick_code = str(pick_code or "").strip()
@@ -547,10 +735,11 @@ class Pan115TransferClient:
                 record_pan115_download_endpoint(self._cookie, label, True)
                 return download_url
             except Exception as error:
-                # 账号失效/分享失效/限流换端点也一样，立即短路，别三端点全试
-                # 再拼一串重复错误（还会加重限流、误伤账号池判断）；这类错误与
+                # 账号失效/分享失效/限流/风控网页换端点也一样，立即短路，
+                # 别三端点全试再拼一串重复错误（风控期三端点全试等于把
+                # 风控命中放大三倍，2026-12-22 实测）；这类错误与
                 # 端点健康无关，不记失败分
-                if classify_pan115_account_error(error) in ("expired", "share_gone", "file_gone") or is_pan115_rate_limited_error(error):
+                if classify_pan115_account_error(error) in ("expired", "share_gone", "file_gone") or is_pan115_risk_control_error(error):
                     raise
                 record_pan115_download_endpoint(self._cookie, label, False)
                 errors.append(f"{label}：{error or type(error).__name__}")
@@ -614,13 +803,13 @@ class Pan115TransferClient:
             "format": "json",
         }
         url = f"{_SHARE_SNAP_URL}?{urlencode(params)}"
-        # 页间节流 + 瞬时错误（超时/风控网页/频繁）指数退避重试；超时与风控在 5 秒默认
-        # 超时时代是"大分享发完就失败"的直接原因
-        await self._throttle_share_list()
+        # 页间节流（在 _fetch_json 内按账号统一节拍）+ 瞬时错误（超时/风控网页/频繁）
+        # 指数退避重试；重试同样经过节拍，避免失败后连发
         last_error: Exception = ValueError("115 分享列表未请求")
         for attempt in range(1, PAN115_SHARE_LIST_MAX_ATTEMPTS + 1):
             try:
-                data = await self._fetch_json(url, share_code, receive_code)
+                async with pan115_enum_gate():
+                    data = await self._fetch_json(url, share_code, receive_code)
                 if not data.get("data"):
                     raise ValueError(data.get("error") or data.get("message") or "115 分享列表为空或无权限访问")
                 return data
@@ -630,23 +819,18 @@ class Pan115TransferClient:
                     raise
                 backoff_ms = PAN115_SHARE_LIST_RETRY_BASE_MS * attempt
                 await asyncio.sleep((backoff_ms + random.uniform(0, backoff_ms * 0.3)) / 1000)
-                await self._throttle_share_list()
         raise last_error
 
     async def _throttle_share_list(self) -> None:
+        # 统一到账号级共享节拍：本 client 的枚举、取直链、删源/清理，
+        # 以及 transfer_service 的取直链入口共用同一把闸（同 cookie 互不并发突发）
         if self._list_interval_ms <= 0:
             return
-        # 节流状态按 cookie 进程级共享并用 Lock 串行：多任务/多 client 实例
-        # 并发时各自算 elapsed 会同时放行，等于没节流
-        state = _throttle_state(self._cookie)
-        async with state["lock"]:
-            wait_ms = self._list_interval_ms - (time.monotonic() - state["last_at"]) * 1000
-            if wait_ms > 0:
-                await asyncio.sleep(wait_ms / 1000)
-            state["last_at"] = time.monotonic()
-            self._last_list_at = state["last_at"]
+        await pan115_account_pace(self._cookie, self._list_interval_ms)
+        self._last_list_at = time.monotonic()
 
     async def _fetch_json(self, url: str, share_code: str, receive_code: str) -> Dict[str, Any]:
+        await self._throttle_share_list()
         response = await self._client.get(
             url,
             headers={
@@ -678,6 +862,8 @@ class Pan115TransferClient:
         last_error: Optional[Exception] = None
         for attempt in range(1, attempts + 1):
             try:
+                # 每次实际请求前都过账号节拍（含重试），重试不会绕过节流
+                await self._throttle_share_list()
                 response = await self._client.request(
                     method,
                     url,
@@ -780,12 +966,8 @@ def _assert_pan115_ok(response: httpx.Response, payload: Dict[str, Any], label: 
     raise ValueError(_pan115_error_message(payload, response.status_code, label))
 
 
-# 进程级节流状态：cookie 指纹 -> {"lock", "last_at", "loop_id"}。
-# Lock 绑定事件循环，循环变化（测试/重启）时重建，避免跨 loop 使用报错。
-_THROTTLE_STATES: Dict[str, Dict[str, Any]] = {}
-
-
-_MAX_TRACKED_ACCOUNTS = 256
+# 进程级节流状态：cookie 指纹 -> {"lock", "last_at", "loop_id"}（定义在模块顶部，
+# 与 pan115_account_pace 共用）。Lock 绑定事件循环，循环变化时重建。
 
 
 def _cookie_fingerprint(cookie: str) -> str:
@@ -899,6 +1081,16 @@ def is_pan115_rate_limited_error(error: Exception) -> bool:
     return bool(_PAN115_RATE_LIMIT_ERROR_RE.search(str(error)))
 
 
+def is_pan115_risk_control_error(error: Exception) -> bool:
+    """115 风控/限流拦截（风控网页、操作频繁、429）：账号级信号，
+    应整批暂停取直链冷却，而不是逐文件重试耗尽失败次数。
+    与普通 transient（超时、直链过期 404）区分：后者不触发冷却。"""
+    message = str(error)
+    if "风控网页" in message or "返回了网页页面" in message:
+        return True
+    return bool(_PAN115_RATE_LIMIT_ERROR_RE.search(message))
+
+
 def _is_transient_share_list_error(error: Exception) -> bool:
     return classify_pan115_account_error(error) == "transient"
 
@@ -980,6 +1172,25 @@ def _local_path_title(path: str) -> str:
     return normalized.rstrip("/").rsplit("/", 1)[-1] or "115 本地盘"
 
 
+def _local_list_params(dir_id: str, limit: int, offset: int, recursive: bool = False) -> Dict[str, str]:
+    params = {
+        "aid": "1",
+        "cid": str(dir_id or "0"),
+        "limit": str(limit),
+        "offset": str(offset),
+        "show_dir": "1",
+        "count_folders": "1",
+        "record_open_time": "1",
+        "format": "json",
+    }
+    if recursive:
+        # cur=0：列出当前目录及其全部子孙（服务端扁平递归）；type=0 全部（含文件夹，
+        # 用于还原相对路径），p115 文档：指定 type/suffix 任一即默认 cur=0，这里显式传
+        params["cur"] = "0"
+        params["type"] = "0"
+    return params
+
+
 def _local_list_items(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     data = payload.get("data")
     if isinstance(data, list):
@@ -1027,6 +1238,19 @@ def _local_item_dir_id(item: Dict[str, Any]) -> str:
 
 def _local_item_file_id(item: Dict[str, Any]) -> str:
     return str(item.get("fid") or item.get("file_id") or item.get("id") or "").strip()
+
+
+def _local_item_signature(item: Dict[str, Any]) -> str:
+    """分页重复检测用的条目指纹。
+
+    注意：115 文件条目的 cid 是“父目录 id”，fid 才是文件自身 id（文件夹相反）。
+    旧写法优先取 cid 会让同一目录下的一整页文件全得到同一个指纹，导致第二页
+    被误判为“重复页”。这里按类型取自身 id，并带名字兜底。
+    """
+    name = _local_item_name(item)
+    if _local_item_is_dir(item):
+        return f"d:{_local_item_dir_id(item) or name}:{name}"
+    return f"f:{_local_item_file_id(item) or name}:{name}"
 
 
 def _local_item_sha1(item: Dict[str, Any]) -> str:
