@@ -70,6 +70,8 @@ PAN115_DIR_CONCURRENCY = 3
 PAN115_LOCAL_FLAT_PAGE_SIZE = _env_int("PAN115_LOCAL_FLAT_PAGE_SIZE", 10000, 100, 10000)
 # 扁平响应里文件夹条目上限保护：超大目录只做回退保护，不无限建 dir_map
 PAN115_LOCAL_FLAT_MAX_DIRS = _env_int("PAN115_LOCAL_FLAT_MAX_DIRS", 200000, 1000, 1000000)
+# 逐目录递归核实的单页大小（权威路径；115 单目录 1000 条一页足够且响应稳定）
+PAN115_LOCAL_DIR_PAGE_SIZE = _env_int("PAN115_LOCAL_DIR_PAGE_SIZE", 1000, 100, 1000)
 # 所有 115 列表类请求的进程级并发上限：多任务同时枚举时不叠加突发
 PAN115_ENUM_GLOBAL_CONCURRENCY = _env_int("PAN115_ENUM_GLOBAL_CONCURRENCY", 2, 1, 4)
 
@@ -368,11 +370,15 @@ class Pan115TransferClient:
     ) -> Dict[str, Any]:
         """遍历 115 本地盘目录。传 on_file 时逐个文件回调（边发现边搬）。
 
-        枚举统一走「扁平枚举」（服务端 cur=0 递归子树 + 大页 offset 分页 +
-        count 终止/漂移检测，参考 p115 iter_files 的调用方式）：一个目录
-        1~N 次请求拿完整子树，不再逐目录递归，深目录也不会放大请求数。
+        枚举分两步，正确性优先：
+        1. 先试扁平枚举（cur=0 大页）。只有「返回了文件且完全没有子目录」才直接采信
+           （这类目录扁平结果就是完整单层清单）；真机实测带子目录时 cur=0 只返回直属
+           条目、不递归子树，若据此判 0 文件会把非空目录误判为空目录假成功。
+        2. 其余情况（0 文件、存在子目录、扁平异常）一律回退「逐目录递归」作为权威
+           路径：按 cid 逐目录列举并分页，直到每个子目录都核实过。枚举接口出错或
+           分页重复直接抛错，任务 failed，不能按空目录 success。
         排除后缀/排除目录在枚举期剪枝，早于取直链/秒传/离线提交。
-        目录存在且枚举成功但 0 个可搬运文件时返回 0 文件（由上层按空目录正常完成）。
+        目录存在、枚举成功且核实后 0 个可搬运文件时返回 0 文件（由上层按空目录正常完成）。
         """
         if not self._cookie.strip():
             raise ValueError("请先配置 115 Cookie")
@@ -393,14 +399,72 @@ class Pan115TransferClient:
                 else:
                     files.append(file)
 
-        flat_meta = await self._collect_local_flat(
-            root_cid, suffixes, skipped_cids, emit_file, dir_map, seen_file_ids
-        )
-        flat_pages = int(flat_meta.get("pages") or 0)
-        flat_files = int(flat_meta.get("files") or 0)
+        # 扁平结果先缓冲，只有确认完整才回放，避免回退时重复产出同一文件
+        flat_buffer: List[TransferFile] = []
+        flat_dir_map: Dict[str, Dict[str, Any]] = {}
+        flat_seen: Set[str] = set()
+        flat_pages = 0
+        flat_files = 0
+        flat_dirs = 0
+        flat_error: Optional[Exception] = None
+
+        async def buffer_flat_file(file: TransferFile) -> None:
+            flat_buffer.append(file)
+
+        try:
+            flat_meta = await self._collect_local_flat(
+                root_cid, suffixes, skipped_cids, buffer_flat_file, flat_dir_map, flat_seen
+            )
+            flat_pages = int(flat_meta.get("pages") or 0)
+            flat_files = int(flat_meta.get("files") or 0)
+            flat_dirs = max(0, len(flat_dir_map) - 1)
+            logger.info(
+                "115 本地盘扁平枚举完成：%s，%s 页，%s 个目录，%s 个文件",
+                normalized_path, flat_pages, flat_dirs, flat_files,
+            )
+        except Exception as error:
+            flat_error = error
+            logger.warning(
+                "115 本地盘扁平枚举异常，回退逐目录递归核实：%s（%s）",
+                normalized_path, format_error(error),
+            )
+
+        if flat_error is None and flat_dirs == 0 and flat_files > 0:
+            for file in flat_buffer:
+                await emit_file(file)
+            return {
+                "title": _local_path_title(normalized_path),
+                "local_path": normalized_path,
+                "root_cid": root_cid,
+                "files": files,
+                "dir_map": flat_dir_map,
+                "strategy": "flat",
+                "pages": flat_pages,
+            }
+
+        if flat_error is None:
+            logger.warning(
+                "115 本地盘扁平枚举未覆盖子目录，回退逐目录递归核实：%s（%s 个目录，%s 个文件）",
+                normalized_path, flat_dirs, flat_files,
+            )
+
+        try:
+            rec_meta = await self._collect_local_recursive(
+                root_cid, suffixes, skipped_cids, emit_file, dir_map, seen_file_ids
+            )
+        except Exception as error:
+            # 逐目录核实是权威路径：它也失败时必须让任务 failed，不能落入 0 文件 success
+            if flat_error is not None:
+                raise RuntimeError(
+                    f"逐目录递归核实失败：{format_error(error)}（扁平枚举亦失败：{format_error(flat_error)}）"
+                ) from error
+            raise
+        rec_pages = int(rec_meta.get("pages") or 0)
+        rec_files = int(rec_meta.get("files") or 0)
+        rec_dirs = int(rec_meta.get("dirs") or 0)
         logger.info(
-            "115 本地盘扁平枚举完成：%s，%s 页，%s 个目录，%s 个文件",
-            normalized_path, flat_pages, max(0, len(dir_map) - 1), flat_files,
+            "115 本地盘逐目录递归核实完成：%s，%s 页，%s 个目录，%s 个文件",
+            normalized_path, rec_pages, rec_dirs, rec_files,
         )
         return {
             "title": _local_path_title(normalized_path),
@@ -408,9 +472,117 @@ class Pan115TransferClient:
             "root_cid": root_cid,
             "files": files,
             "dir_map": dir_map,
-            "strategy": "flat",
-            "pages": flat_pages,
+            "strategy": "recursive",
+            "pages": rec_pages,
         }
+
+    async def _collect_local_recursive(
+        self,
+        root_cid: str,
+        suffixes: Set[str],
+        skipped_cids: Set[str],
+        emit_file: Callable[[TransferFile], Awaitable[None]],
+        dir_map: Dict[str, Dict[str, Any]],
+        seen_file_ids: Set[str],
+    ) -> Dict[str, Any]:
+        """逐目录递归列举（权威路径）：按 cid 逐目录列举+分页，逐个核实全部子目录。
+
+        返回 {"pages": n, "files": m, "dirs": d}；分页重复/超上限/接口错误直接抛错，
+        由上层把任务标为失败（绝不按空目录成功）。
+        """
+        from collections import deque
+
+        root = str(root_cid)
+        page_size = PAN115_LOCAL_DIR_PAGE_SIZE
+        dir_map[root] = {"cid": root, "parentCid": "", "name": "", "path": []}
+        queue: deque = deque([(root, [])])
+        pages = 0
+        emitted = 0
+        dirs = 0
+
+        while queue:
+            cid, rel_path = queue.popleft()
+            offset = 0
+            total_count: Optional[int] = None
+            page_signatures: Set[Any] = set()
+            while True:
+                if pages >= PAN115_MAX_LIST_PAGES:
+                    raise ValueError(f"115 本地盘逐目录列表分页超过上限 {PAN115_MAX_LIST_PAGES} 页，已停止遍历")
+                page = await self.list_local_dir(cid, page_size, offset)
+                pages += 1
+                items = _local_list_items(page)
+                if not items:
+                    break
+                signature = tuple(_local_item_signature(item) for item in items) + (len(items),)
+                if signature in page_signatures:
+                    raise ValueError("115 本地盘逐目录列表分页重复（服务端未推进 offset），已停止遍历")
+                page_signatures.add(signature)
+                new_count = _local_list_count(page, -1)
+                if new_count >= 0:
+                    if total_count is None:
+                        total_count = new_count
+                    elif new_count != total_count:
+                        logger.warning(
+                            "115 本地盘逐目录列表 count 漂移：%s -> %s（cid=%s，offset=%s）",
+                            total_count, new_count, cid, offset,
+                        )
+                        total_count = max(total_count, new_count)
+                for item in items:
+                    name = _local_item_name(item)
+                    if not name:
+                        continue
+                    if _local_item_is_dir(item):
+                        child_cid = _local_item_dir_id(item)
+                        if not child_cid or child_cid == root or child_cid == cid:
+                            continue
+                        if child_cid in skipped_cids or child_cid in dir_map:
+                            continue  # 排除目录整棵子树剪枝；已登记防成环/重复
+                        if len(dir_map) >= PAN115_LOCAL_FLAT_MAX_DIRS:
+                            raise ValueError(f"115 本地盘目录数超过 {PAN115_LOCAL_FLAT_MAX_DIRS} 上限，已停止")
+                        child_path = [*rel_path, name]
+                        dir_map[child_cid] = {
+                            "cid": child_cid,
+                            "parentCid": cid,
+                            "name": name,
+                            "path": child_path,
+                        }
+                        dirs += 1
+                        queue.append((child_cid, child_path))
+                        continue
+                    # 排除规则在枚举期剪枝：早于秒传/取直链/离线提交
+                    if suffixes and _file_suffix(name) in suffixes:
+                        continue
+                    file_id = _local_item_file_id(item)
+                    if not file_id or file_id in seen_file_ids:
+                        continue
+                    seen_file_ids.add(file_id)
+                    file: TransferFile = {
+                        "id": file_id,
+                        "name": name,
+                        "size": _int_value(
+                            item.get("s")
+                            or item.get("fs")
+                            or item.get("file_size")
+                            or item.get("size")
+                            or 0
+                        ),
+                        "sha1": _local_item_sha1(item) or None,
+                        "path": list(rel_path),
+                        "status": "pending",
+                        "parentDirId": cid,
+                    }
+                    pick_code = _local_item_pickcode(item)
+                    if pick_code:
+                        file["pickCode"] = pick_code  # type: ignore[typeddict-unknown-key]
+                    file["sourceType"] = "115_local"  # type: ignore[typeddict-unknown-key]
+                    file["localFileId"] = file_id  # type: ignore[typeddict-unknown-key]
+                    emitted += 1
+                    await emit_file(file)
+                offset += len(items)
+                if len(items) < page_size and (total_count is None or offset >= total_count):
+                    break
+
+        return {"pages": pages, "files": emitted, "dirs": dirs}
 
     async def _collect_local_flat(
         self,
@@ -424,7 +596,8 @@ class Pan115TransferClient:
         """扁平枚举（cur=0 服务端递归）实现，流式产出全部文件与目录映射。
 
         返回 {"pages": n, "files": m}；分页重复/超过安全上限/接口错误直接抛错，
-        由上层标为任务失败，不再回退逐目录递归。
+        由上层决定是否回退逐目录递归核实（真机 cur=0 仅返回直属条目，不能单独作为
+        全子树完整性的依据）。
         """
         from collections import deque
 

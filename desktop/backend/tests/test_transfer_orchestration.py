@@ -74,6 +74,8 @@ class FlatLocalClient(Pan115TransferClient):
 
     async def list_local_dir(self, dir_id: str, limit: int, offset: int) -> dict:
         self.vertical_calls += 1
+        if callable(self.vertical):
+            return self.vertical(str(dir_id), limit, offset)
         items = self.vertical.get(str(dir_id), [])
         page = items[offset:offset + limit]
         return {"data": page, "count": len(items), "offset": offset + len(page)}
@@ -83,42 +85,63 @@ class FlatEnumerationTests(unittest.TestCase):
     def _run(self, coro):
         return asyncio.run(coro)
 
-    def test_deep_directory_flat_single_request(self):
-        """12 层深目录 + 每层文件 + 根目录 50 文件：扁平 1 次请求拿全，路径还原正确。"""
-        items = [_dir_item(f"d{i}", "root" if i == 1 else f"d{i - 1}", f"L{i}") for i in range(1, 13)]
-        items += [_file_item(f"r{i}", "root", f"root{i}.bin") for i in range(50)]
-        for i in range(1, 13):
-            items.append(_file_item(f"f{i}", f"d{i}", f"deep{i}.mp4"))
+    def test_flat_single_level_fast_path(self):
+        """单层目录（无子目录、有文件）：扁平结果完整，直接采信，不触发逐目录递归。"""
+        items = [_file_item(f"f{i}", "root", f"r{i}.mp4") for i in range(5)]
         client = FlatLocalClient(items, {})
+        got = []
 
         async def go():
-            got = []
             async def on_file(f):
-                got.append(f)
+                got.append((f["name"], tuple(f["path"])))
+
             try:
-                result = await client.inspect_local_path("/任意目录", on_file=on_file)
+                res = await client.inspect_local_path("/单层", on_file=on_file)
             finally:
                 await client.close()
-            return result, got
+            return res
 
-        result, got = self._run(go())
-        self.assertEqual(result["strategy"], "flat")
+        res = self._run(go())
+        self.assertEqual(res["strategy"], "flat")
         self.assertEqual(client.flat_calls, 1)
-        self.assertEqual(client.vertical_calls, 0)  # 不逐目录递归
-        self.assertEqual(len(got), 62)
-        by_name = {f["name"]: f for f in got}
-        self.assertEqual(by_name["root1.bin"]["path"], [])
-        self.assertEqual(by_name["deep12.mp4"]["path"], [f"L{i}" for i in range(1, 13)])
-        self.assertEqual(by_name["deep1.mp4"]["path"], ["L1"])
-        only_paths = {f["name"]: f["path"] for f in result["files"]} if result["files"] else {}
-        self.assertEqual(only_paths, {})
+        self.assertEqual(client.vertical_calls, 0)
+        self.assertEqual(sorted(got), [(f"r{i}.mp4", ()) for i in range(5)])
 
-    def test_ten_thousand_files_large_pages(self):
-        """1 万文件清单：大页分页流式产出，回调数量准确且耗时受控。"""
+    def test_deep_directory_recursive_paths(self):
+        """12 层深目录：扁平只返回直属子目录时回退逐目录，全部层级文件都能发现且路径正确。"""
+        root_items = [_dir_item("d1", "root", "L1")]
+        vertical = {"root": root_items}
+        for i in range(1, 13):
+            items = [_file_item(f"f{i}", f"d{i}", f"deep{i}.mp4", size=200)]
+            if i < 12:
+                items.append(_dir_item(f"d{i + 1}", f"d{i}", f"L{i + 1}"))
+            vertical[f"d{i}"] = items
+        client = FlatLocalClient(root_items, vertical)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append(f)
+
+            try:
+                res = await client.inspect_local_path("/任意目录", on_file=on_file)
+            finally:
+                await client.close()
+            return res, got
+
+        res, got = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(client.flat_calls, 1)
+        self.assertEqual(len(got), 12)
+        by_name = {f["name"]: f for f in got}
+        for i in range(1, 13):
+            self.assertEqual(by_name[f"deep{i}.mp4"]["path"], [f"L{k}" for k in range(1, i + 1)])
+        self.assertEqual(len(res["dir_map"]) - 1, 12)
+
+    def test_flat_single_level_large_pages(self):
+        """单层 1 万文件：大页分页流式产出，回调数量准确且耗时受控。"""
         count = 10000
-        items = [_dir_item("sub", "root", "Sub")]
-        items += [_file_item(f"a{i}", "root", f"r{i}.bin") for i in range(count // 2)]
-        items += [_file_item(f"b{i}", "sub", f"s{i}.bin") for i in range(count - count // 2)]
+        items = [_file_item(f"a{i}", "root", f"r{i}.bin") for i in range(count)]
         client = FlatLocalClient(items, {})
         seen = []
         t0 = time.monotonic()
@@ -126,6 +149,7 @@ class FlatEnumerationTests(unittest.TestCase):
         async def go():
             async def on_file(f):
                 seen.append(f["id"])
+
             try:
                 with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 4000):
                     result = await client.inspect_local_path("/big", on_file=on_file)
@@ -138,27 +162,145 @@ class FlatEnumerationTests(unittest.TestCase):
         self.assertEqual(result["strategy"], "flat")
         self.assertEqual(len(seen), count)
         self.assertEqual(len(set(seen)), count)
-        self.assertEqual(client.flat_calls, 3)  # 10001 条按 4000/页 = 3 页
+        self.assertEqual(client.flat_calls, 3)  # 10000 条按 4000/页 = 3 页
         self.assertEqual(client.vertical_calls, 0)
         self.assertLess(elapsed, 5.0, f"1 万文件扁平枚举耗时过长：{elapsed:.2f}s")
 
-    def test_exclude_suffix_and_excluded_dir_pruned_before_emit(self):
-        items = [
-            _dir_item("d1", "root", "Keep"),
-            _dir_item("d2", "root", "Skip"),
-            _dir_item("d3", "d2", "Nested"),
-            _file_item("f1", "root", "a.mp4"),
-            _file_item("f2", "root", "b.tmp"),
-            _file_item("f3", "d1", "c.mkv"),
-            _file_item("f4", "d2", "d.mp4"),
-            _file_item("f5", "d3", "e.mp4"),
+    def test_flat_dirs_zero_files_falls_back_and_finds_nested_files(self):
+        """线上故障回归：扁平返回「2 个目录、0 个文件」但子目录里有资源，必须回退逐目录发现并搬运。"""
+        root_items = [
+            _dir_item("d1", "root", "绝密押运.S01"),
+            _dir_item("d2", "root", "天在上.S01"),
         ]
-        client = FlatLocalClient(items, {})
+        vertical = {
+            "root": root_items,
+            "d1": [_file_item("f1", "d1", "E01.mkv", 100), _file_item("f2", "d1", "E02.mkv", 200)],
+            "d2": [_file_item("f3", "d2", "E01.mkv", 300)],
+        }
+        client = FlatLocalClient(root_items, vertical)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append((f["name"], tuple(f["path"]), f["size"]))
+
+            try:
+                with self.assertLogs(pan115_transfer.logger, level="INFO") as cm:
+                    res = await client.inspect_local_path("/转存", on_file=on_file)
+            finally:
+                await client.close()
+            return res, "\n".join(cm.output)
+
+        res, logs = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(client.flat_calls, 1)
+        self.assertEqual(client.vertical_calls, 3)  # root + d1 + d2
+        self.assertEqual(
+            sorted(got),
+            [
+                ("E01.mkv", ("天在上.S01",), 300),
+                ("E01.mkv", ("绝密押运.S01",), 100),
+                ("E02.mkv", ("绝密押运.S01",), 200),
+            ],
+        )
+        self.assertIn("115 本地盘扁平枚举完成：/转存，1 页，2 个目录，0 个文件", logs)
+        self.assertIn("回退逐目录递归核实", logs)
+
+    def test_flat_partial_root_files_and_dirs_uses_recursive_authoritative(self):
+        """扁平同时返回根目录文件和子目录：不能只搬根文件漏掉子树，回退后不重不漏。"""
+        root_items = [
+            _dir_item("d1", "root", "Sub"),
+            _file_item("f0", "root", "top.mp4", size=100),
+        ]
+        vertical = {
+            "root": root_items,
+            "d1": [_file_item("f1", "d1", "nested.mp4", size=200)],
+        }
+        client = FlatLocalClient(root_items, vertical)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append((f["name"], tuple(f["path"])))
+
+            try:
+                res = await client.inspect_local_path("/mixed", on_file=on_file)
+            finally:
+                await client.close()
+            return res
+
+        res = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(sorted(got), [("nested.mp4", ("Sub",)), ("top.mp4", ())])
+
+    def test_flat_exception_falls_back_to_recursive_and_succeeds(self):
+        """扁平接口异常时回退逐目录；逐目录核实到文件则正常产出。"""
+        def broken_flat(dir_id, limit, offset):
+            raise RuntimeError("115 本地盘列表(扁平) 接口异常")
+
+        client = FlatLocalClient(
+            broken_flat,
+            {"root": [_file_item("f1", "root", "ok.mp4", size=100)]},
+        )
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append(f["name"])
+
+            try:
+                with self.assertLogs(pan115_transfer.logger, level="WARNING") as cm:
+                    res = await client.inspect_local_path("/err", on_file=on_file)
+            finally:
+                await client.close()
+            return res, "\n".join(cm.output)
+
+        res, logs = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(got, ["ok.mp4"])
+        self.assertEqual(client.vertical_calls, 1)
+        self.assertIn("扁平枚举异常，回退逐目录递归核实", logs)
+
+    def test_api_error_fails_when_recursive_also_errors(self):
+        """线上故障回归：扁平与逐目录都接口异常时必须抛错（任务 failed），不能按空目录假成功。"""
+        def broken_flat(dir_id, limit, offset):
+            raise RuntimeError("115 本地盘列表(扁平) 接口异常")
+
+        def broken_vertical(dir_id, limit, offset):
+            raise RuntimeError("115 本地盘列表 接口异常")
+
+        client = FlatLocalClient(broken_flat, broken_vertical)
+
+        async def go():
+            try:
+                await client.inspect_local_path("/err", on_file=lambda f: asyncio.sleep(0))
+            finally:
+                await client.close()
+
+        with self.assertRaisesRegex(RuntimeError, "逐目录递归核实失败.*接口异常"):
+            self._run(go())
+        self.assertEqual(client.flat_calls, 1)
+        self.assertEqual(client.vertical_calls, 1)
+
+    def test_exclude_suffix_and_excluded_dir_pruned_before_emit(self):
+        vertical = {
+            "root": [
+                _dir_item("d1", "root", "Keep"),
+                _dir_item("d2", "root", "Skip"),
+                _file_item("f1", "root", "a.mp4"),
+                _file_item("f2", "root", "b.tmp"),
+            ],
+            "d1": [_file_item("f3", "d1", "c.mkv")],
+            "d2": [_file_item("f4", "d2", "d.mp4")],
+        }
+        # 扁平返回含目录 → 回退逐目录（root 的 flat 项与 vertical root 一致）
+        client = FlatLocalClient(vertical["root"], vertical)
         got = []
 
         async def go():
             async def on_file(f):
                 got.append(f)
+
             try:
                 await client.inspect_local_path("/x", exclude_suffixes=["tmp"], exclude_cids=["d2"], on_file=on_file)
             finally:
@@ -166,215 +308,39 @@ class FlatEnumerationTests(unittest.TestCase):
 
         self._run(go())
         self.assertEqual(sorted(f["name"] for f in got), ["a.mp4", "c.mkv"])
+        # 被排除目录 d2 整棵子树剪枝：未发起列表请求
+        self.assertEqual(client.vertical_calls, 2)
 
-    def test_count_drift_is_tolerated_without_loop(self):
-        def pager(dir_id, limit, offset):
-            all_items = [
-                _dir_item("d1", "root", "A"),
-                _file_item("f1", "root", "a.mp4"),
-                _file_item("f2", "d1", "b.mp4"),
-                _file_item("f3", "d1", "c.mp4"),
-            ]
-            page = all_items[offset:offset + limit]
-            # 第一页 count 报 3（少报），之后恢复真实总数 4：只告警并继续，不应漏文件/死循环
-            count = 3 if offset == 0 else len(all_items)
-            return {"data": page, "count": count, "offset": offset + len(page)}
-
-        client = FlatLocalClient(pager, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append(f["name"])
-            try:
-                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
-                    res = await client.inspect_local_path("/drift", on_file=on_file)
-            finally:
-                await client.close()
-            return res
-
-        res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(sorted(got), ["a.mp4", "b.mp4", "c.mp4"])
-        self.assertLessEqual(client.flat_calls, 3)
-
-    def test_duplicate_page_raises_no_infinite_loop(self):
-        fixed = [_dir_item("d1", "root", "A"), _file_item("f1", "root", "a.mp4")]
-
-        def pager(dir_id, limit, offset):
-            # 服务端永远返回同一页（offset 不推进）→ 触发重复页保护，直接报错失败
-            return {"data": fixed, "count": 100, "offset": 0}
-
-        client = FlatLocalClient(pager, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append(f["name"])
-            try:
-                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
-                    await client.inspect_local_path("/dup", on_file=on_file)
-            finally:
-                await client.close()
-
-        with self.assertRaisesRegex(ValueError, "分页重复"):
-            self._run(go())
-        self.assertEqual(client.flat_calls, 2)
-        self.assertEqual(client.vertical_calls, 0)
-        self.assertLessEqual(len(got), 1)
-
-    def test_flat_params_and_dir_filtering(self):
-        """扁平参数：cur=0/type=0/show_dir=1/count_folders=1/大页；文件夹条目只建路径不产文件。"""
-        from app.pan115_transfer import _local_item_is_dir, _local_list_params
-
-        params = _local_list_params("root", 10000, 0, recursive=True)
-        self.assertEqual(
-            {k: params[k] for k in ("cur", "type", "show_dir", "count_folders", "limit", "offset")},
-            {"cur": "0", "type": "0", "show_dir": "1", "count_folders": "1", "limit": "10000", "offset": "0"},
-        )
-        plain = _local_list_params("root", 1000, 0, recursive=False)
-        self.assertNotIn("cur", plain)
-        self.assertNotIn("type", plain)
-        # 目录/文件识别沿用旧逐目录逻辑：fc=0 或无 sha 且无 fid/size 判目录；有 fid/size 或 sha 判文件
-        self.assertTrue(_local_item_is_dir(_dir_item("d1", "root", "D")))
-        self.assertTrue(_local_item_is_dir({"cid": "d2", "pid": "root", "n": "D2", "sha": ""}))
-        self.assertFalse(_local_item_is_dir(_file_item("f1", "root", "a.mp4")))
-        self.assertFalse(_local_item_is_dir({"fid": "f2", "cid": "root", "n": "b.mp4", "sha": "bb"}))
-        # 仅 fc=0 的目录节点不会产生文件；文件带文件夹字段但 fc=1/sha 有值仍按文件处理
-        items = [_dir_item("d1", "root", "D"), _file_item("f1", "d1", "a.mp4"), {"cid": "d2", "pid": "root", "n": "NoSha"}]
-        client = FlatLocalClient(items, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append((f["name"], tuple(f["path"])))
-
-            try:
-                await client.inspect_local_path("/f", on_file=on_file)
-            finally:
-                await client.close()
-
-        self._run(go())
-        self.assertEqual(got, [("a.mp4", ("D",))])
-
-    def test_late_parent_folder_and_child_folder_across_pages(self):
-        """文件/子目录条目早于父目录或父目录跨页晚到：路径仍正确还原，不漏不重。"""
-        items = [
-            _file_item("f1", "d2", "early.mp4"),          # 父目录 d2 还没出现
-            _dir_item("d3", "d2", "Deep"),               # 子目录 d3 也早于 d2
-            _file_item("f2", "d3", "deep.mp4"),          # d3 的父目录 d2 也未出现
-            _dir_item("d2", "root", "Late"),             # 父目录最后才到
-            _file_item("f3", "d3", "deep2.mp4"),
-            _file_item("f4", "root", "top.mp4"),
+    def test_all_files_filtered_by_exclude_rules_returns_zero_files(self):
+        """线上故障回归：逐目录核实后文件确被排除规则过滤光，0 文件按空任务 success。"""
+        root_items = [
+            _dir_item("d1", "root", "Sub"),
+            _file_item("f1", "root", "a.tmp", 100),
         ]
-        client = FlatLocalClient(items, {})
+        vertical = {
+            "root": root_items,
+            "d1": [_file_item("f2", "d1", "b.tmp", 200)],
+        }
+        client = FlatLocalClient(root_items, vertical)
         got = []
 
         async def go():
             async def on_file(f):
-                got.append((f["name"], tuple(f["path"])))
+                got.append(f)
 
             try:
-                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
-                    res = await client.inspect_local_path("/late", on_file=on_file)
+                res = await client.inspect_local_path("/skip", exclude_suffixes=["tmp"], on_file=on_file)
             finally:
                 await client.close()
             return res
 
         res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(client.flat_calls, 4)  # 6 条/页大小 2：第 4 次请求返回空页确认结束
-        self.assertEqual(
-            sorted(got),
-            [
-                ("deep.mp4", ("Late", "Deep")),
-                ("deep2.mp4", ("Late", "Deep")),
-                ("early.mp4", ("Late",)),
-                ("top.mp4", ()),
-            ],
-        )
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(got, [])
+        self.assertEqual(client.vertical_calls, 2)
 
-    def test_orphan_and_cycle_dirs_do_not_block_or_hang(self):
-        """孤儿文件（父目录缺失）与目录成环：不阻塞正常文件、不死循环。"""
-        items = [
-            _dir_item("d1", "root", "Good"),
-            _file_item("f1", "d1", "ok.mp4"),
-            _file_item("fx", "missing", "orphan.mp4"),
-            _dir_item("da", "db", "A"),
-            _dir_item("db", "da", "B"),
-            _file_item("fa", "da", "cyc.mp4"),
-            _file_item("f0", "root", "top.mp4"),
-        ]
-        client = FlatLocalClient(items, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append((f["name"], tuple(f["path"])))
-
-            try:
-                with self.assertLogs(pan115_transfer.logger, level="WARNING"):
-                    res = await client.inspect_local_path("/edge", on_file=on_file)
-            finally:
-                await client.close()
-            return res
-
-        res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(sorted(got), [("ok.mp4", ("Good",)), ("top.mp4", ())])
-        self.assertEqual(client.flat_calls, 1)
-
-    def test_count_under_report_on_boundary_does_not_drop_tail(self):
-        """count 少报恰好等于首页 offset：满页不提前收尾，继续翻页拿全尾部文件。"""
-        all_items = [_file_item(f"f{i}", "root", f"f{i}.mp4") for i in range(5)]
-
-        def pager(dir_id, limit, offset):
-            page = all_items[offset:offset + limit]
-            return {"data": page, "count": 2, "offset": offset + len(page)}
-
-        client = FlatLocalClient(pager, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append(f["name"])
-
-            try:
-                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
-                    res = await client.inspect_local_path("/under", on_file=on_file)
-            finally:
-                await client.close()
-            return res
-
-        res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(sorted(got), [f"f{i}.mp4" for i in range(5)])
-
-    def test_same_dir_files_across_pages_not_false_duplicate(self):
-        """同一目录下多页文件（文件项 cid 都是父目录 id）：不会被误判成重复页。"""
-        all_items = [_file_item(f"f{i}", "root", f"same{i}.mp4") for i in range(7)]
-        client = FlatLocalClient(all_items, {})
-        got = []
-
-        async def go():
-            async def on_file(f):
-                got.append(f["name"])
-
-            try:
-                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
-                    res = await client.inspect_local_path("/samedir", on_file=on_file)
-            finally:
-                await client.close()
-            return res
-
-        res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(sorted(got), [f"same{i}.mp4" for i in range(7)])
-        self.assertEqual(client.vertical_calls, 0)
-        self.assertEqual(client.flat_calls, 4)  # 2+2+2+1（末页短页且到 count 即停）
-
-    def test_flat_empty_result_returns_zero_files(self):
-        """目录确实为空：扁平返回空列表时按 0 文件正常返回，不再回退逐目录。"""
+    def test_true_empty_dir_success(self):
+        """线上故障回归：扁平返回空、逐目录核实根目录也确为空 → 0 文件正常返回。"""
         def flat_pager(dir_id, limit, offset):
             return {"data": [], "count": 0, "offset": 0}
 
@@ -393,23 +359,24 @@ class FlatEnumerationTests(unittest.TestCase):
             return res, "\n".join(cm.output)
 
         res, logs = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
-        self.assertEqual(res["pages"], 1)
+        self.assertEqual(res["strategy"], "recursive")
         self.assertEqual(res["files"], [])
         self.assertEqual(got, [])
         self.assertEqual(client.flat_calls, 1)
-        self.assertEqual(client.vertical_calls, 0)
+        self.assertEqual(client.vertical_calls, 1)  # 核实根目录一次，确认真空
         self.assertIn("115 本地盘扁平枚举完成：/转存，1 页，0 个目录，0 个文件", logs)
+        self.assertIn("115 本地盘逐目录递归核实完成：/转存，1 页，0 个目录，0 个文件", logs)
 
-    def test_flat_dirs_without_files_returns_zero_files(self):
-        """扁平页只有目录条目、没有任何文件：正常返回 0 文件，不再探测/回退逐目录。"""
-        flat_items = [_dir_item("d1", "root", "Sub"), _dir_item("d2", "d1", "Deep")]
-        client = FlatLocalClient(flat_items, {})
+    def test_dirs_only_but_subdirs_truly_empty_zero_files(self):
+        """扁平只有目录、逐目录核实子目录也为空：返回 0 文件，不是假成功。"""
+        flat_items = [_dir_item("d1", "root", "Sub")]
+        vertical = {"root": flat_items, "d1": []}
+        client = FlatLocalClient(flat_items, vertical)
         got = []
 
         async def go():
             async def on_file(f):
-                got.append((f["name"], tuple(f["path"])))
+                got.append(f)
 
             try:
                 res = await client.inspect_local_path("/nested", on_file=on_file)
@@ -418,11 +385,152 @@ class FlatEnumerationTests(unittest.TestCase):
             return res
 
         res = self._run(go())
-        self.assertEqual(res["strategy"], "flat")
+        self.assertEqual(res["strategy"], "recursive")
         self.assertEqual(res["files"], [])
         self.assertEqual(got, [])
-        self.assertEqual(client.flat_calls, 1)
-        self.assertEqual(client.vertical_calls, 0)
+        self.assertEqual(client.vertical_calls, 2)
+
+    def test_flat_params_and_dir_filtering(self):
+        """扁平参数：cur=0/type=0/show_dir=1/count_folders=1/大页；文件夹条目只建路径不产文件。"""
+        from app.pan115_transfer import _local_item_is_dir, _local_list_params
+
+        params = _local_list_params("root", 10000, 0, recursive=True)
+        self.assertEqual(
+            {k: params[k] for k in ("cur", "type", "show_dir", "count_folders", "limit", "offset")},
+            {"cur": "0", "type": "0", "show_dir": "1", "count_folders": "1", "limit": "10000", "offset": "0"},
+        )
+        plain = _local_list_params("root", 1000, 0, recursive=False)
+        self.assertNotIn("cur", plain)
+        self.assertNotIn("type", plain)
+        # 目录/文件识别：fc=0 或无 sha 且无 fid/size 判目录；有 fid/size 或 sha 判文件
+        self.assertTrue(_local_item_is_dir(_dir_item("d1", "root", "D")))
+        self.assertTrue(_local_item_is_dir({"cid": "d2", "pid": "root", "n": "D2", "sha": ""}))
+        self.assertFalse(_local_item_is_dir(_file_item("f1", "root", "a.mp4")))
+        self.assertFalse(_local_item_is_dir({"fid": "f2", "cid": "root", "n": "b.mp4", "sha": "bb"}))
+        vertical = {
+            "root": [_dir_item("d1", "root", "D"), {"cid": "d2", "pid": "root", "n": "NoSha"}],
+            "d1": [_file_item("f1", "d1", "a.mp4")],
+        }
+        client = FlatLocalClient(vertical["root"], vertical)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append((f["name"], tuple(f["path"])))
+
+            try:
+                await client.inspect_local_path("/f", on_file=on_file)
+            finally:
+                await client.close()
+
+        self._run(go())
+        self.assertEqual(got, [("a.mp4", ("D",))])
+
+    def test_flat_count_drift_is_tolerated_without_loop(self):
+        def pager(dir_id, limit, offset):
+            all_items = [_file_item(f"f{i}", "root", f"a{i}.mp4") for i in range(5)]
+            page = all_items[offset:offset + limit]
+            # 第一页 count 报 3（少报），之后恢复真实总数 5：只告警并继续，不应漏文件/死循环
+            count = 3 if offset == 0 else len(all_items)
+            return {"data": page, "count": count, "offset": offset + len(page)}
+
+        client = FlatLocalClient(pager, {})
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append(f["name"])
+
+            try:
+                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2):
+                    res = await client.inspect_local_path("/drift", on_file=on_file)
+            finally:
+                await client.close()
+            return res
+
+        res = self._run(go())
+        self.assertEqual(res["strategy"], "flat")
+        self.assertEqual(sorted(got), [f"a{i}.mp4" for i in range(5)])
+        self.assertEqual(client.flat_calls, 3)
+
+    def test_duplicate_page_raises_no_infinite_loop(self):
+        fixed = [_file_item("f1", "root", "a.mp4"), _file_item("f2", "root", "b.mp4")]
+
+        def pager(dir_id, limit, offset):
+            # 服务端永远返回同一页（offset 不推进）→ 触发重复页保护，直接报错失败
+            return {"data": fixed, "count": 100, "offset": 0}
+
+        client = FlatLocalClient(pager, pager)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append(f["name"])
+
+            try:
+                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_FLAT_PAGE_SIZE", 2), \
+                        mock.patch.object(pan115_transfer, "PAN115_LOCAL_DIR_PAGE_SIZE", 2):
+                    await client.inspect_local_path("/dup", on_file=on_file)
+            finally:
+                await client.close()
+
+        with self.assertRaisesRegex(RuntimeError, "分页重复"):
+            self._run(go())
+        self.assertEqual(client.flat_calls, 2)
+        self.assertEqual(client.vertical_calls, 2)
+        # 重复页报错前首页可能已流式产出（不推进进度），但任务会 failed，绝不按空目录 success
+        self.assertTrue(set(got) <= {"a.mp4", "b.mp4"})
+
+    def test_recursive_count_under_report_paginates_tail(self):
+        """逐目录核实分页：count 少报但满页时继续翻页，不漏尾部文件。"""
+        all_items = [_file_item(f"f{i}", "root", f"f{i}.mp4") for i in range(5)]
+
+        def pager(dir_id, limit, offset):
+            page = all_items[offset:offset + limit]
+            return {"data": page, "count": 2, "offset": offset + len(page)}
+
+        client = FlatLocalClient([], pager)  # 扁平空响应必须回退核实
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append(f["name"])
+
+            try:
+                with mock.patch.object(pan115_transfer, "PAN115_LOCAL_DIR_PAGE_SIZE", 2):
+                    res = await client.inspect_local_path("/under", on_file=on_file)
+            finally:
+                await client.close()
+            return res
+
+        res = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(sorted(got), [f"f{i}.mp4" for i in range(5)])
+
+    def test_recursive_cycle_dirs_do_not_hang(self):
+        """逐目录递归遇到目录成环（子目录指回已登记祖先/已访问目录）：不重复入队、不死循环。"""
+        vertical = {
+            "root": [_dir_item("d1", "root", "A"), _file_item("f0", "root", "top.mp4")],
+            "d1": [_dir_item("d2", "d1", "B"), _file_item("f1", "d1", "a.mp4")],
+            "d2": [_dir_item("d1", "d2", "Back"), _file_item("f2", "d2", "b.mp4")],
+        }
+        client = FlatLocalClient(vertical["root"], vertical)
+        got = []
+
+        async def go():
+            async def on_file(f):
+                got.append((f["name"], tuple(f["path"])))
+
+            try:
+                res = await client.inspect_local_path("/edge", on_file=on_file)
+            finally:
+                await client.close()
+            return res
+
+        res = self._run(go())
+        self.assertEqual(res["strategy"], "recursive")
+        self.assertEqual(sorted(got), [("a.mp4", ("A",)), ("b.mp4", ("A", "B")), ("top.mp4", ())])
+        self.assertEqual(client.vertical_calls, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -1165,12 +1273,15 @@ class EmptyTaskSemanticsTests(unittest.TestCase):
         self.assertEqual([e for e in task["logs"] if e.get("level") == "error"], [])
 
     def test_flat_nonempty_streams_into_pipeline_with_paths(self):
-        """扁平枚举非空目录：流式进入搬运管线，相对路径正确，不再调用逐目录列举。"""
+        """本地盘含子目录：扁平只返回直属条目，回退逐目录核实后流式进入管线，路径正确不重不漏。"""
         flat_items = [
             _dir_item("d1", "root", "Sub"),
             _file_item("f0", "root", "top.mp4", size=100),
-            _file_item("f1", "d1", "nested.mp4", size=200),
         ]
+        vertical = {
+            "root": flat_items,
+            "d1": [_file_item("f1", "d1", "nested.mp4", size=200)],
+        }
 
         class Service(FakeService):
             strategy = ""
@@ -1190,7 +1301,7 @@ class EmptyTaskSemanticsTests(unittest.TestCase):
                 return None
 
             async def _inspect_pan115_local_path(self, task, path, account, config, on_file=None):
-                client = FlatLocalClient(flat_items, {})
+                client = FlatLocalClient(flat_items, vertical)
                 try:
                     result = await client.inspect_local_path(path, on_file=on_file)
                 finally:
@@ -1213,9 +1324,9 @@ class EmptyTaskSemanticsTests(unittest.TestCase):
         pipeline._prepare_file = fake_prepare
         self._run(pipeline.run())
 
-        self.assertEqual(service.strategy, "flat")
+        self.assertEqual(service.strategy, "recursive")
         self.assertEqual(service.flat_calls, 1)
-        self.assertEqual(service.vertical_calls, 0)
+        self.assertEqual(service.vertical_calls, 2)
         self.assertEqual(task["status"], "success")
         self.assertEqual(task["totalFiles"], 2)
         by_name = {f["name"]: f for f in task["files"]}
@@ -1223,6 +1334,40 @@ class EmptyTaskSemanticsTests(unittest.TestCase):
         self.assertEqual(by_name["nested.mp4"]["path"], ["Sub"])
         self.assertEqual(by_name["top.mp4"]["status"], "skipped")
         self.assertEqual(by_name["nested.mp4"]["status"], "skipped")
+
+    def test_local_api_error_marks_task_failed_not_success(self):
+        """线上故障回归：本地盘列表接口异常且核实也失败时，任务必须 failed，不能按空目录 success。"""
+        def broken_flat(dir_id, limit, offset):
+            raise RuntimeError("115 本地盘列表(扁平) 接口异常")
+
+        def broken_vertical(dir_id, limit, offset):
+            raise RuntimeError("115 本地盘列表 接口异常")
+
+        class Service(FakeService):
+            async def _create_pan123_client(self):
+                return FakePan123()
+
+            def _filter_live_accounts(self, accounts, task=None):
+                return accounts or []
+
+            def _local_source_pan115_account(self):
+                return {"name": "T", "cookie": "dummy"}
+
+            async def _inspect_pan115_local_path(self, task, path, account, config, on_file=None):
+                client = FlatLocalClient(broken_flat, broken_vertical)
+                try:
+                    result = await client.inspect_local_path(path, on_file=on_file)
+                finally:
+                    await client.close()
+                return {"inspection": result, "account": account}
+
+        task = self._make_local_task()
+        pipeline = _make_pipeline(task, service=Service())
+        with self.assertRaises(RuntimeError) as ctx:
+            self._run(pipeline.run())
+        self.assertIn("接口异常", str(ctx.exception))
+        self.assertNotEqual(task["status"], "success")
+        self.assertEqual(task.get("totalFiles", 0), 0)
 
     def test_missing_local_dir_still_fails(self):
         """目录不存在属于真实错误：异常必须以 failed 收尾，不能按空目录 success。"""
