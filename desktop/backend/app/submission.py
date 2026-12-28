@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 import httpx
 
 from .defaults import DEFAULT_SUBMISSION_CONFIG
+from . import recognition_core
 from .netproxy import pan_proxy_kwargs
 from .pan115 import (
     extract_pan115_offline_links,
@@ -468,6 +469,12 @@ async def build_submission_draft(
         version_note = _detect_multi_version_note(file_names, config, media)
         if version_note:
             metadata["note"] = version_note
+        else:
+            # 频道备注复用臻影备注口径（zy_submission_tags）：没填链接备注、没有多版本备注时，
+            # 用识别出的技术字段 + 同目录字幕文件生成「S01 2160p WEB-DL HDR ...」一行备注。
+            zy_note = build_zy_style_submission_note(metadata, recognition["inspection"])
+            if zy_note:
+                metadata["note"] = zy_note
     documents = normalize_submission_documents(link.get("documents") or link.get("document"))
     # 脚本直投 meta 里携带的发布组信息只喂路由事实（文件名已被油猴导出洗掉组名时，
     # 客户端识别不到、但路由要能按「原始发布组」决定公开/私有档）；不参与渲染
@@ -538,6 +545,18 @@ def _tmdb_candidates_match_title(candidates: List[Dict[str, Any]], query: str) -
     return False
 
 
+def _submission_primary_season(metadata: Dict[str, Any], inspection: Dict[str, Any]) -> int:
+    seasons = recognition_core.season_episode_seasons(str(metadata.get("seasonEpisode") or ""))
+    if seasons:
+        return int(seasons[0])
+    for name in deduplicate_file_names(inspection.get("fileNames") or []):
+        base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+        parsed = recognition_core.parse_episode(base, 1)
+        if parsed["episode"] > 0:
+            return int(parsed["season"] or 1)
+    return 0
+
+
 async def find_submission_media(
     config: Dict[str, Any],
     metadata: Dict[str, Any],
@@ -548,6 +567,7 @@ async def find_submission_media(
     normalized_type = media_type if media_type in {"movie", "tv"} else None
     title = str(metadata.get("title") or inspection.get("title") or first_media_filename(inspection.get("fileNames") or []) or "未识别媒体").strip()
     year = str(metadata.get("year") or "").strip()
+    season = _submission_primary_season(metadata, inspection)
     tmdb_id = int(metadata.get("tmdbId") or 0)
     token = str(config.get("tmdbToken") or "").strip()
     language = str(config.get("tmdbLanguage") or "zh-CN").strip() or "zh-CN"
@@ -555,14 +575,72 @@ async def find_submission_media(
     media: Dict[str, Any] = {}
     if token:
         try:
-            from .tmdb import pick_best_tmdb_candidate, tmdb_find_by_id, tmdb_search_candidates, tmdb_title_key
+            from .tmdb import (
+                pick_best_tmdb_candidate,
+                tmdb_choose_marked_candidate,
+                tmdb_find_by_id,
+                tmdb_has_exact_title,
+                tmdb_pick_recognized_candidate,
+                tmdb_search_candidates,
+                tmdb_title_key,
+            )
 
-            candidates = await tmdb_find_by_id(token, language, tmdb_id, normalized_type, force_refresh=force_refresh) if tmdb_id else []
+            file_names = deduplicate_file_names(inspection.get("fileNames") or [])
+            inspection_title = str(inspection.get("title") or "").strip()
+            folder_hint = inspection_title if inspection_title and not recognition_core.is_video_file(inspection_title) else ""
+            group = recognition_core.analyze_group(file_names, folder_hint)
+            raw_text = "\n".join([str(inspection.get("title") or ""), str(inspection.get("rawText") or "")])
+            explicit_movie = bool(re.search(r"(?:电影|影片|🎬)", raw_text)) and not re.search(
+                r"(?:电视剧|剧集|连续剧|番剧|📺)", raw_text
+            )
+            kind_evidence = (
+                bool(str(metadata.get("seasonEpisode") or "").strip())
+                or bool(group.get("hasTvEvidence"))
+                or bool(group.get("groupTv"))
+                or explicit_movie
+            )
+            allow_cross_type = True
+
+            candidates: List[Dict[str, Any]] = []
+            if tmdb_id:
+                # `{tmdb-N}` 标记：类型有证据先取该类型、失败再试另一类型；无证据双类型并取按标题/年份择优。
+                primary_kind = normalized_type or "movie"
+                other_kind = "tv" if primary_kind == "movie" else "movie"
+                if kind_evidence:
+                    candidates = await tmdb_find_by_id(
+                        token, language, tmdb_id, primary_kind, force_refresh=force_refresh
+                    )
+                    if not candidates:
+                        candidates = await tmdb_find_by_id(
+                            token, language, tmdb_id, other_kind, force_refresh=force_refresh
+                        )
+                else:
+                    primary = await tmdb_find_by_id(
+                        token, language, tmdb_id, primary_kind, force_refresh=force_refresh
+                    )
+                    if primary and title and any(tmdb_has_exact_title(item, title) for item in primary):
+                        candidates = primary
+                    else:
+                        other = await tmdb_find_by_id(
+                            token, language, tmdb_id, other_kind, force_refresh=force_refresh
+                        )
+                        both = [*primary, *other]
+                        if len(both) > 1:
+                            best = tmdb_choose_marked_candidate(both, title, year, season, normalized_type)
+                            candidates = [best] if best else both
+                        else:
+                            candidates = both
+
+            # 剧集显式季号 >1 时文件名年份是本季播出年，TMDB 首播年过滤按首播年，首轮不传年份。
+            search_year = "" if normalized_type == "tv" and season > 1 else year
+
             # ID 撞库/标记打错兜底：ID 查到的片子标题与识别标题完全对不上时，
-            # 补一轮标题搜索合并候选，让评分裁决（标题命中权重高于类型权重）
+            # 补一轮标题搜索合并候选，让评分裁决（标题命中权重高于类型权重）。
             if candidates and title and not _tmdb_candidates_match_title(candidates, title):
                 try:
-                    searched = await tmdb_search_candidates(token, language, title, year, normalized_type, force_refresh=force_refresh)
+                    searched = await tmdb_search_candidates(
+                        token, language, title, search_year, normalized_type, force_refresh=force_refresh
+                    )
                 except Exception:
                     searched = []
                 seen_keys = {(str(item.get("mediaType") or ""), int(item.get("tmdbId") or 0)) for item in candidates}
@@ -571,9 +649,32 @@ async def find_submission_media(
                     if (str(item.get("mediaType") or ""), int(item.get("tmdbId") or 0)) not in seen_keys
                 ]
             if not candidates and title:
-                candidates = await tmdb_search_candidates(token, language, title, year, normalized_type, force_refresh=force_refresh)
-            if candidates:
-                media = pick_best_tmdb_candidate(candidates, title, year, normalized_type)
+                candidates = await tmdb_search_candidates(
+                    token, language, title, search_year, normalized_type, force_refresh=force_refresh
+                )
+            chosen = tmdb_pick_recognized_candidate(candidates, title, year, season, normalized_type) if candidates else None
+            if chosen is None and allow_cross_type and normalized_type and title:
+                # 单一类型选不出达标候选（类型推断只是猜测）时走综合搜索跨类型补一轮，合并后仍按原类型偏好打分。
+                try:
+                    cross = await tmdb_search_candidates(
+                        token, language, title, "", None, force_refresh=force_refresh
+                    )
+                except Exception:
+                    cross = []
+                if cross:
+                    seen_keys = {(str(item.get("mediaType") or ""), int(item.get("tmdbId") or 0)) for item in candidates}
+                    merged = list(candidates)
+                    for item in cross:
+                        key = (str(item.get("mediaType") or ""), int(item.get("tmdbId") or 0))
+                        if key not in seen_keys:
+                            seen_keys.add(key)
+                            merged.append(item)
+                    candidates = merged
+                    chosen = tmdb_pick_recognized_candidate(candidates, title, year, season, normalized_type)
+            if chosen is None and candidates:
+                chosen = pick_best_tmdb_candidate(candidates, title, year, normalized_type)
+            if chosen is not None:
+                media = chosen
         except Exception:
             pass
 
@@ -662,29 +763,50 @@ def recognize_submission_metadata(text: str, inspection: Dict[str, Any], config:
         if item
     )
     release_group_files = deduplicate_file_names([*file_names, *extract_likely_file_names(source_text)])
+    inspection_title = str(inspection.get("title") or "").strip()
+    folder_hint = inspection_title if inspection_title and not recognition_core.is_video_file(inspection_title) else ""
+    group = recognition_core.analyze_group(file_names, folder_hint)
     title, year = extract_title_year(source_text)
+    group_title = str(group.get("groupTitle") or "").strip()
+    group_year = str(group.get("groupYear") or "").strip()
+    group_inferred = bool(group.get("bareSequences") or group.get("episodeForms"))
+    if group_inferred and group_title:
+        # 裸编号序列 / 集名形态的组标题比单文件文本截断更可靠（`向风而行01` → `向风而行`）。
+        title = clean_title(recognition_core.resolve_title_year(group_title)[0] or group_title)
+        year = group_year if re.fullmatch(r"(?:19|20)\d{2}", group_year or "") else (year or "")
+    media_type = infer_submission_media_type(source_text)
+    if group.get("hasTvEvidence") and not _submission_text_forces_movie(text, inspection):
+        media_type = "tv"
+    if media_type == "unknown" and group.get("groupTv"):
+        media_type = "tv"
+    if not year and re.fullmatch(r"(?:19|20)\d{2}", group_year or ""):
+        year = group_year
+    season_episode = summarize_season_episodes(file_names, folder_hint) or first_season_episode(source_text)
+    quality, source, effect, video_codec, audio_codec, fps, bit_depth, web_source = collect_group_technical_fields(
+        file_names, source_text, config
+    )
     metadata: Dict[str, Any] = {
         "tmdbId": extract_tmdb_id(source_text),
         "doubanRating": extract_douban_rating(source_text),
-        "mediaType": infer_submission_media_type(source_text),
+        "mediaType": media_type,
         "title": title or infer_title_from_text(source_text) or infer_title_from_file_names(file_names),
         "year": year or extract_year(source_text),
-        "quality": collect_quality(file_names) or extract_quality(source_text),
-        "source": collect_source(file_names) or extract_source(source_text),
-        "resourceType": collect_source(file_names) or extract_source(source_text),
+        "quality": quality,
+        "source": source,
+        "resourceType": source,
         "size": str(inspection.get("size") or ""),
-        "seasonEpisode": summarize_season_episodes(file_names) or first_season_episode(source_text),
-        "effect": collect_effect(file_names) or extract_effect(source_text),
+        "seasonEpisode": season_episode,
+        "effect": effect,
         "edition": "",
         "videoFormat": "",
         "resourceTerm": "",
         "releaseGroup": collect_release_group(release_group_files, config),
-        "videoCodec": collect_video_codec(file_names) or extract_video_codec(source_text),
+        "videoCodec": video_codec,
         "videoBit": "",
-        "audioCodec": collect_audio_codec(file_names) or extract_audio_codec(source_text),
-        "fps": collect_fps(file_names) or extract_fps(source_text),
-        "bitDepth": collect_bit_depth(file_names) or extract_bit_depth(source_text),
-        "webSource": collect_web_source(file_names, config) or extract_web_source(source_text, config),
+        "audioCodec": audio_codec,
+        "fps": fps,
+        "bitDepth": bit_depth,
+        "webSource": web_source,
         "itunes": collect_itunes_source(file_names) or extract_itunes_source(source_text),
         "highQuality": "HQ" if re.search(r"\bHQ\b", source_text, re.I) else "",
         "edr": "EDR" if re.search(r"\bEDR\b", source_text, re.I) else "",
@@ -695,6 +817,48 @@ def recognize_submission_metadata(text: str, inspection: Dict[str, Any], config:
     apply_config_recognition_rules(metadata, source_text, config, release_group_files)
     metadata["tags"] = build_submission_tags(metadata)
     return {key: value for key, value in metadata.items() if value not in (None, "") or key == "tags"}
+
+
+def _submission_text_forces_movie(text: str, inspection: Dict[str, Any]) -> bool:
+    """源文案明确写电影/🎬 且没有电视剧/📺 时，不让组级剧集证据硬改类型。"""
+    combined = "\n".join([str(text or ""), str(inspection.get("title") or ""), str(inspection.get("rawText") or "")])
+    if re.search(r"(?:电视剧|剧集|连续剧|番剧|📺)", combined):
+        return False
+    return bool(re.search(r"(?:电影|影片|🎬)", combined))
+
+
+def collect_group_technical_fields(
+    file_names: List[str],
+    source_text: str,
+    config: Optional[Dict[str, Any]] = None,
+) -> tuple[str, str, str, str, str, str, str, str]:
+    """组级技术规格（移植 APP 组规格众数继承）：同目录视频逐字段取众数，全空字段退回分享文案识别。"""
+    videos = submission_video_file_names(file_names)
+    quality = recognition_core.tech_mode_value(
+        [extract_quality(name) for name in videos], ""
+    ) or extract_quality(source_text)
+    source = normalize_source_variants(recognition_core.tech_mode_value(
+        [extract_source(name) for name in videos], ""
+    )) or extract_source(source_text)
+    effect = recognition_core.tech_mode_value(
+        [extract_effect(name) for name in videos], ""
+    ) or extract_effect(source_text)
+    video_codec = recognition_core.tech_mode_value(
+        [extract_video_codec(name) for name in videos], ""
+    ) or extract_video_codec(source_text)
+    audio_codec = recognition_core.tech_mode_value(
+        [extract_audio_codec(name) for name in videos], ""
+    ) or extract_audio_codec(source_text)
+    fps = recognition_core.tech_mode_value(
+        [extract_fps(name) for name in videos], ""
+    ) or extract_fps(source_text)
+    bit_depth = recognition_core.tech_mode_value(
+        [extract_bit_depth(name) for name in videos], ""
+    ) or extract_bit_depth(source_text)
+    web_source = recognition_core.tech_mode_value(
+        [extract_web_source(name, config) for name in videos], ""
+    ) or extract_web_source(source_text, config)
+    return quality, source, effect, video_codec, audio_codec, fps, bit_depth, web_source
 
 
 def extract_douban_rating(value: str) -> Optional[float]:
@@ -1407,7 +1571,7 @@ def extract_title_year(value: str) -> tuple[str, str]:
 
 def infer_submission_media_type(value: str) -> str:
     text = str(value or "")
-    if re.search(r"\bS\d{1,3}(?:E\d{1,5})?\b", text, re.I) or re.search(r"第\s*\d{1,5}\s*[季集]", text):
+    if recognition_core.has_explicit_season_episode(text) or recognition_core.looks_like_tv(text) or re.search(r"第\s*\d{1,5}\s*[季集]", text):
         return "tv"
     if re.search(r"(?:电视剧|剧集|连续剧|番剧|📺)", text):
         return "tv"
@@ -1465,24 +1629,20 @@ def extract_tmdb_id(value: str) -> Optional[int]:
 
 
 def extract_year(value: str) -> str:
-    match = YEAR_RE.search(str(value or ""))
-    return match.group(1) if match else ""
+    take = recognition_core.find_year(str(value or ""))
+    return take[0] if take else ""
 
 
 def first_season_episode(value: str) -> str:
     text = str(value or "")
-    match = re.search(r"\bS(?P<season>\d{1,3})\s*E(?P<episode>\d{1,5})(?:\s*[-~]\s*E?(?P<last>\d{1,5}))?\b", text, re.I)
-    if match:
-        season = int(match.group("season"))
-        episode = int(match.group("episode"))
-        last = int(match.group("last")) if match.group("last") else None
-        return format_season_episode(season, episode, last)
-    match = re.search(r"(?:第\s*)?(?P<episode>\d{1,5})\s*集", text)
-    if match:
-        return format_season_episode(1, int(match.group("episode")), None)
-    match = re.search(r"\b(?:EP|E)(?P<episode>\d{1,5})\b", text, re.I)
-    if match:
-        return format_season_episode(1, int(match.group("episode")), None)
+    for line in text.splitlines():
+        candidate = line.strip()
+        if not candidate or candidate.startswith("http") or "123pan" in candidate or "123FLCPV2$" in candidate:
+            continue
+        base = candidate.replace("\\", "/").rsplit("/", 1)[-1]
+        parsed = recognition_core.parse_episode(base, 1)
+        if parsed["episode"] > 0:
+            return format_season_episode(parsed["season"], parsed["episode"], parsed["endEpisode"] or None)
     return ""
 
 
@@ -1506,26 +1666,19 @@ def episode_season_hint(path: str) -> int:
     return 1
 
 
-def summarize_season_episodes(file_names: Iterable[Any]) -> str:
-    episodes: List[tuple[int, int]] = []
-    for name in file_names:
-        text = str(name or "")
-        match = re.search(r"\bS(?P<season>\d{1,3})\s*E(?P<episode>\d{1,5})\b", text, re.I)
-        if match:
-            episodes.append((int(match.group("season")), int(match.group("episode"))))
-            continue
-        bare = _BARE_EPISODE_RE.search(text)
-        if bare:
-            episodes.append((episode_season_hint(text), int(bare.group(1))))
-    if not episodes:
-        return ""
-    seasons = sorted({season for season, _episode in episodes})
-    if len(seasons) == 1:
-        values = sorted({episode for season, episode in episodes if season == seasons[0]})
-        if len(values) > 1:
-            return format_season_episode(seasons[0], values[0], values[-1])
-        return format_season_episode(seasons[0], values[0], None)
-    return f"S{seasons[0]:02d}-S{seasons[-1]:02d}"
+def summarize_season_episodes(file_names: Iterable[Any], folder_hint: str = "") -> str:
+    names = [str(name or "") for name in file_names]
+    group = recognition_core.analyze_group(names, folder_hint)
+    if group.get("seasonEpisode"):
+        return str(group["seasonEpisode"])
+    # 兜底：没有视频扩展名/不被组视频规则收进来的文件名，沿用显式季集/裸 EP 摘要。
+    episodes: List[tuple[int, int, int]] = []
+    for name in names:
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        parsed = recognition_core.parse_episode(base, episode_season_hint(name))
+        if parsed["episode"] > 0:
+            episodes.append((int(parsed["season"]), int(parsed["episode"]), int(parsed["endEpisode"] or 0)))
+    return recognition_core.season_episode_summary(episodes)
 
 
 def format_season_episode(season: int, episode: int, last: Optional[int]) -> str:
@@ -1870,6 +2023,44 @@ def join_variants(values: Iterable[str]) -> str:
             seen.add(key)
             out.append(clean)
     return "/".join(out)
+
+
+def build_zy_style_submission_note(metadata: Dict[str, Any], inspection: Dict[str, Any]) -> str:
+    """复用臻影投稿的备注生成（`zy_submission_tags`）作为频道帖备注；无视频文件时不生成。"""
+    from .zy_text import SUBTITLE_EXTENSIONS, zy_submission_tags
+
+    file_names = deduplicate_file_names(inspection.get("fileNames") or [])
+    videos = submission_video_file_names(file_names)
+    if not videos:
+        return ""
+    inspection_title = str(inspection.get("title") or "").strip()
+    folder_hint = inspection_title if inspection_title and not recognition_core.is_video_file(inspection_title) else ""
+    seasons = recognition_core.season_episode_seasons(str(metadata.get("seasonEpisode") or ""))
+    if not seasons:
+        group = recognition_core.analyze_group(videos, folder_hint)
+        seasons = recognition_core.season_episode_seasons(str(group.get("seasonEpisode") or ""))
+    sidecars = [
+        name
+        for name in file_names
+        if re.search(r"\.([A-Za-z0-9]+)$", name)
+        and re.search(r"\.([A-Za-z0-9]+)$", name).group(1).lower() in SUBTITLE_EXTENSIONS
+    ]
+    tags = zy_submission_tags({
+        "fileName": videos[0],
+        "videoFormat": str(metadata.get("quality") or ""),
+        "resourceType": str(metadata.get("source") or metadata.get("resourceType") or ""),
+        "effect": str(metadata.get("effect") or ""),
+        "seasons": seasons,
+        "audioCodec": str(metadata.get("audioCodec") or ""),
+        "videoCodec": str(metadata.get("videoCodec") or ""),
+        "videoBit": str(metadata.get("bitDepth") or ""),
+        "fps": str(metadata.get("fps") or ""),
+        "webSource": str(metadata.get("webSource") or ""),
+        "facts": None,
+        "extras": None,
+        "sidecarSubtitles": sidecars,
+    })
+    return str(tags.get("note") or "").strip()
 
 
 def _detect_multi_version_note(

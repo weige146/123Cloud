@@ -488,9 +488,9 @@ class SubmissionDraftTests(unittest.TestCase):
             self.assertEqual(with_meta["metadata"]["source"], "UHD BluRay Remux", "meta 传原始识别值")
             self.assertEqual(with_meta["metadata"]["resourceType"], "UHD BluRay Remux")
             self.assertEqual(with_meta["metadata"]["audioCodec"], "TrueHD.7.1.Atmos")
-            # 原盘显示映射走客户端：meta 的 source+quality 被客户端映射成「4K蓝光原盘REMUX」渲染
-            self.assertIn("蓝光原盘REMUX", with_meta["caption"])
-            self.assertNotIn("蓝光原盘REMUX", control["caption"], "对照草稿没有原盘信号，映射不误触发")
+            # 频道备注默认复用臻影备注口径（zy_submission_tags）：原盘源识别成「蓝光原盘 REMUX」写进备注
+            self.assertIn("蓝光原盘 REMUX", with_meta["caption"])
+            self.assertNotIn("蓝光原盘 REMUX", control["caption"], "对照草稿没有原盘信号，不误写原盘备注")
 
     def test_fastlink_json_preview_does_not_send_seed_document_to_bot(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1115,7 +1115,8 @@ class SubmissionDraftTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(draft["metadata"]["seasonEpisode"], "S01")
-                self.assertIn("S01 2160p WEB-DL HDR 60FPS HEVC AAC", draft["caption"])
+                # 频道备注复用臻影备注口径：2160p → 4K、季号 S01、其余技术项一致
+                self.assertIn("S01 4K WEB-DL HDR 60FPS HEVC AAC", draft["caption"])
                 self.assertNotIn("S01E01-E12", draft["caption"])
                 self.assertEqual(draft["routeChannelId"], "completed")
 

@@ -424,3 +424,140 @@ export interface AccountCooldown {
   name: string;
   remainingMinutes: number;
 }
+
+
+// ====== 臻影（zy4k.com）会员投稿 ======
+
+export interface ZyConfig {
+  points: number;
+  extraNote: string;
+  finished: boolean;
+  semiAuto: boolean;
+  cookie: string;
+  updatedAt: string;
+}
+
+export interface ZySession {
+  loggedIn: boolean;
+  checkedAt: string;
+  hasCookie: boolean;
+}
+
+export interface ZyConfigPayload {
+  ok: boolean;
+  config: ZyConfig;
+  session: ZySession;
+}
+
+export interface ZyFilm {
+  doubanId: string;
+  tmdbId: string;
+  source: string;
+  title: string;
+  year: string;
+  kind: string;
+  rating: string;
+  votes: string;
+  url: string;
+  pic: string;
+  inSite: boolean;
+  inSiteId: number;
+  auto: boolean;
+  matchedAlias: string;
+}
+
+export interface ZyRejected {
+  resolution: string[];
+  channel: string[];
+  sub_lang: string[];
+  sub_type: string[];
+}
+
+export interface ZyDraft {
+  shareUrl: string;
+  code: string;
+  size: string;
+  keyword: string;
+  tmdbId: string;
+  kind: string;
+  points: number;
+  status: string;
+  resolution: string[];
+  channel: string[];
+  subLang: string[];
+  subType: string[];
+  note: string;
+  rejected?: ZyRejected;
+}
+
+export interface ZyPrepareResult {
+  ok: boolean;
+  /** blocked / failed / needLogin / choosing / ready */
+  stage: string;
+  draft: ZyDraft | null;
+  warning: string;
+  name: string;
+  probeUrl: string;
+  semiAuto: boolean;
+  existingPostId: number;
+  existingLink: string;
+  candidates: ZyFilm[];
+  picked: ZyFilm | null;
+  guessApplied: boolean;
+  needEmail: boolean;
+  authNotice: string;
+  loginMessage: string;
+  blocked?: boolean;
+  message?: string;
+  needLogin?: boolean;
+}
+
+export interface ZySubmitResult {
+  ok: boolean;
+  result: {
+    id: number;
+    link: string;
+    film: string;
+    created: boolean;
+    updated: boolean;
+    reward: number;
+    message: string;
+  };
+  session: ZySession;
+}
+
+export interface ZyBatchEntry {
+  key: string;
+  name: string;
+  url: string;
+  /** waiting / running / done / updated / failed / cancelled / skipped */
+  status: string;
+  stage: string;
+  message: string;
+  link: string;
+}
+
+export interface ZyBatchSummary {
+  total: number;
+  waiting: number;
+  running: number;
+  done: number;
+  updated: number;
+  failed: number;
+  cancelled: number;
+  skipped: number;
+  finished: boolean;
+}
+
+export interface ZyBatchJob {
+  id: string;
+  running: boolean;
+  finished: boolean;
+  cancelRequested: boolean;
+  notice: string;
+  error: string;
+  progressText: string;
+  entries: ZyBatchEntry[];
+  summary: ZyBatchSummary;
+  createdAt: string;
+}

@@ -32,10 +32,11 @@ const navigation: NavigationItem[] = [
     shortLabel: "投稿",
     icon: "mdi-send",
     path: "/admin/submission",
-    routes: ["/admin/submission", "/admin/display"],
+    routes: ["/admin/submission", "/admin/display", "/admin/zy-submit"],
     children: [
       { label: "投稿机器人", path: "/admin/submission", icon: "mdi-robot" },
       { label: "投稿展示", path: "/admin/display", icon: "mdi-file-document-outline" },
+      { label: "臻影投稿", path: "/admin/zy-submit", icon: "mdi-upload" },
     ],
   },
   {

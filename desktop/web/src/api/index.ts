@@ -20,6 +20,13 @@ import type {
   RoutingSimulateResult,
   TelegramSessionStartResult,
   TelegramSessionVerifyResult,
+  ZyConfigPayload,
+  ZyDraft,
+  ZyFilm,
+  ZyPrepareResult,
+  ZySubmitResult,
+  ZyBatchJob,
+  ZySession,
 } from "./types";
 
 export interface MyChannelConfig {
@@ -635,3 +642,25 @@ export const libraryApi = {
 function libraryTokenQuery(token: string): string {
   return token ? `?token=${encodeURIComponent(token)}` : "";
 }
+
+
+// ====== 臻影（zy4k.com）会员投稿 ======
+export const zyApi = {
+  getConfig: () => api.get<ZyConfigPayload>("/api/zy/config"),
+  putConfig: (patch: Partial<{ points: number; extraNote: string; finished: boolean; semiAuto: boolean; cookie: string }>) =>
+    api.put<ZyConfigPayload>("/api/zy/config", patch),
+  refreshSession: (cookie?: string) =>
+    api.post<{ ok: boolean; loggedIn: boolean; message: string; checkedAt: string; session: ZySession }>(
+      "/api/zy/session/refresh",
+      cookie === undefined ? {} : { cookie },
+    ),
+  prepare: (url: string, code = "") =>
+    api.post<ZyPrepareResult>("/api/zy/prepare", { url, code }),
+  submit: (draft: ZyDraft | Record<string, unknown>, film: ZyFilm | Record<string, unknown>, editPostId = 0) =>
+    api.post<ZySubmitResult>("/api/zy/submit", { draft, film, editPostId }),
+  startBatch: (text: string) => api.post<{ ok: boolean; job: ZyBatchJob }>("/api/zy/batch", { text }),
+  currentBatch: () => api.get<{ ok: boolean; job: ZyBatchJob | null }>("/api/zy/batch/current"),
+  getBatch: (jobId: string) => api.get<{ ok: boolean; job: ZyBatchJob }>(`/api/zy/batch/${encodeURIComponent(jobId)}`),
+  cancelBatch: (jobId: string) =>
+    api.post<{ ok: boolean; job: ZyBatchJob }>(`/api/zy/batch/${encodeURIComponent(jobId)}/cancel`, {}),
+};

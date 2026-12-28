@@ -4,11 +4,14 @@
 export class ApiError extends Error {
   status: number;
   detail: string;
-  constructor(message: string, status = 0, detail = "") {
+  /** 结构化错误（如臻影投稿的 login_required / session_expired / email_required）携带的机器码 */
+  code: string;
+  constructor(message: string, status = 0, detail = "", code = "") {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.code = code;
   }
 }
 
@@ -22,10 +25,22 @@ export async function readJson<T = unknown>(response: Response): Promise<T> {
       data = { detail: text };
     }
   }
-  const payload = data as { ok?: boolean; detail?: string; message?: string };
+  const payload = data as { ok?: boolean; detail?: unknown; message?: string };
+  const detail = payload.detail;
+  let message = "";
+  let code = "";
+  if (typeof detail === "string") {
+    message = detail;
+  } else if (detail && typeof detail === "object") {
+    // FastAPI 的 detail 也可能是对象：{ message, code }
+    const record = detail as { message?: unknown; code?: unknown; detail?: unknown };
+    if (typeof record.message === "string") message = record.message;
+    if (typeof record.code === "string") code = record.code;
+    if (!message && typeof record.detail === "string") message = record.detail;
+  }
+  if (!message && typeof payload.message === "string") message = payload.message;
   if (!response.ok || payload.ok === false) {
-    const message = payload.detail || payload.message || `请求失败 (${response.status})`;
-    throw new ApiError(message, response.status, payload.detail || "");
+    throw new ApiError(message || `请求失败 (${response.status})`, response.status, message, code);
   }
   return data as T;
 }

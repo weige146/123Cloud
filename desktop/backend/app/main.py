@@ -53,6 +53,15 @@ from .pan123 import (
 from .pan115_transfer import extract_115_links
 from .pan123_dir import browse_pan123_dir
 from .session_store import SessionStore, positive_user_ids, utc_now_iso
+from .zy_submission import (
+    ZyApiError,
+    ZyBatchBusy,
+    ZyDraftBlocked,
+    ZyDraftError,
+    ZyLoginRequired,
+    ZyRequestError,
+    ZyService,
+)
 from .submission import (
     build_submission_display_preview,
     clear_submission_drafts,
@@ -170,6 +179,7 @@ store = SessionStore(DATA_DIR)
 movie_library_db.init(store.db_file)
 pan123 = Pan123Client()
 transfer_service = TransferService(store)
+zy_service = ZyService(store)
 logger = logging.getLogger(__name__)
 
 
@@ -251,6 +261,7 @@ TELEGRAM_BOT_COMMANDS = [
     {"command": "start", "description": "启动 115 本地盘搬运"},
     {"command": "123dir", "description": "123 网盘目录搬运到 115"},
     {"command": "123share", "description": "123 分享链接搬运到 115"},
+    {"command": "zy4k", "description": "臻影投稿：/zy4k 分享链接"},
     {"command": "recycle", "description": "删除回收站"},
 ]
 
@@ -417,6 +428,8 @@ async def handle_transfer_telegram_update(update: Dict[str, Any], bot_token: str
             except Exception as error:
                 await send_telegram_text(bot_token, chat_id, f"115 回收站清理失败：{error}")
             return True
+        if command == "/zy4k":
+            return await handle_zy4k_command(bot_token, chat_id, source_message_id, payload)
         if command == "/123dir":
             transfer_config = normalize_transfer_config(store.read_config())
             # 默认从 115→123 的落地目录往回搬
@@ -483,6 +496,10 @@ async def handle_transfer_telegram_update(update: Dict[str, Any], bot_token: str
         except Exception as error:
             await send_telegram_text(bot_token, chat_id, f"115 本地盘搬运入队失败：{error}")
         return True
+
+    zy4k_match = re.match(r"(?i)^zy4k(?:\s+|$)(.*)$", text, re.S)
+    if zy4k_match:
+        return await handle_zy4k_command(bot_token, chat_id, source_message_id, zy4k_match.group(1))
 
     submission_links = extract_submission_links(text)[:3]
     web_share_links = [link for link in submission_links if str(link.get("provider") or "") == "123pan"]
@@ -780,6 +797,86 @@ async def handle_admin_pan123_share_links(
         await send_telegram_text(bot_token, chat_id, "123 分享处理异常：\n" + "\n".join(errors[:3]))
     return bool(submission_links or copy_count or missing_passwords or errors)
 
+def format_zy_bot_report(report: Dict[str, Any]) -> str:
+    """把 /zy4k 批量结果整理成一条 Telegram 文本回复。"""
+    results = report.get("results") if isinstance(report.get("results"), list) else []
+    total = len(results)
+    blocks: List[str] = []
+    for index, item in enumerate(results, 1):
+        if not isinstance(item, dict):
+            continue
+        prefix = f"{index}. " if total > 1 else ""
+        name = str(item.get("name") or "分享链接")
+        status = str(item.get("status") or "")
+        message = str(item.get("message") or "")
+        film = str(item.get("filmTitle") or "")
+        warning = str(item.get("warning") or "")
+        film_suffix = f"（{film}）" if film else ""
+        if status == "done":
+            lines = [f"{prefix}✅ {name}：投稿成功{film_suffix}"]
+        elif status == "updated":
+            lines = [f"{prefix}✅ {name}：已更新原投稿{film_suffix}"]
+        elif status == "manual":
+            lines = [f"{prefix}🖐 {name}：{message}"]
+            candidates = item.get("candidates") if isinstance(item.get("candidates"), list) else []
+            if candidates:
+                lines.append("候选：" + " / ".join(str(entry) for entry in candidates))
+        elif status == "blocked":
+            lines = [f"{prefix}⛔ {name}：{message}"]
+        elif status == "needLogin":
+            lines = [f"{prefix}🔐 {name}：{message}"]
+            if "页面" not in message:
+                lines.append("请到后台「臻影投稿」页面配置并验证登录 Cookie 后再试。")
+        elif status == "skipped":
+            lines = [f"{prefix}⏭ {name}：已跳过（{message}）"]
+        else:
+            lines = [f"{prefix}❌ {name}：{message or '投稿失败'}"]
+        if status in ("done", "updated"):
+            link = str(item.get("link") or "")
+            if link:
+                lines.append(link)
+            if message and message not in ("投稿成功", "已更新原投稿"):
+                lines.append(message)
+        if warning:
+            lines.append(f"提示：{warning}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) if blocks else "臻影投稿没有处理结果"
+
+
+async def handle_zy4k_command(
+    bot_token: str,
+    chat_id: int,
+    source_message_id: int,
+    payload: str,
+) -> bool:
+    """机器人 /zy4k 命令：粘贴分享链接直接走臻影投稿（唯一候选自动提交，已投稿自动更新）。"""
+    text = str(payload or "").strip()
+    if not text:
+        await send_telegram_text(
+            bot_token, chat_id,
+            "用法：/zy4k 123分享链接 [提取码]\n可一次粘贴多条分享链接；多候选、缺 TMDB 标记或登录失效时请到后台「臻影投稿」页面处理。",
+        )
+        return True
+    try:
+        report = await zy_service.submit_from_bot(text)
+    except ZyRequestError as error:
+        await send_telegram_text(bot_token, chat_id, f"臻影投稿失败：{error.message}")
+        return True
+    except ZyLoginRequired as error:
+        await send_telegram_text(
+            bot_token, chat_id,
+            f"臻影投稿需要先登录：{error.message}\n请到后台「臻影投稿」页面配置并验证登录 Cookie 后再试。",
+        )
+        return True
+    except Exception as error:
+        await send_telegram_text(bot_token, chat_id, f"臻影投稿失败：{error or '请求失败'}")
+        return True
+    await send_telegram_text(bot_token, chat_id, format_zy_bot_report(report))
+    if source_message_id:
+        await delete_telegram_messages(bot_token, chat_id, [source_message_id])
+    return True
+
+
 async def handle_pending_pan123_copy_password(
     bot_token: str,
     chat_id: int,
@@ -823,6 +920,7 @@ def telegram_pan115_help_text() -> str:
         "/start 路径或CID 搬运指定的 115 本地盘目录",
         "/123dir 目录ID 把 123 网盘目录搬运到 115（根目录填 0）",
         "/123share 分享链接 [提取码] 把 123 分享链接搬运到 115",
+        "/zy4k 分享链接 [提取码] 直接投稿到臻影（需先在后台「臻影投稿」配置登录）",
         "/recycle 删除回收站（清空 115 回收站）",
         "",
         "直接发送 115 分享链接和提取码：搬运到 123 云盘",
@@ -3711,6 +3809,140 @@ async def delete_transfer_offline_task(task_id: int) -> Dict[str, Any]:
 @app.delete("/api/transfer/offline/completed")
 async def delete_completed_transfer_offline_tasks() -> Dict[str, Any]:
     return {"ok": True, "deleted": 0, "message": "123 OpenAPI 暂不支持列出并删除已完成离线任务"}
+
+
+
+# ===== 臻影（zy4k.com）会员投稿 =====
+
+
+class ZyConfigRequest(BaseModel):
+    points: Optional[int] = None
+    extraNote: Optional[str] = None
+    finished: Optional[bool] = None
+    semiAuto: Optional[bool] = None
+    cookie: Optional[str] = None
+
+
+class ZySessionRefreshRequest(BaseModel):
+    cookie: Optional[str] = None
+
+
+class ZyPrepareRequest(BaseModel):
+    url: str = ""
+    code: str = ""
+
+
+class ZySubmitRequest(BaseModel):
+    draft: Dict[str, Any] = Field(default_factory=dict)
+    film: Dict[str, Any] = Field(default_factory=dict)
+    editPostId: int = 0
+
+
+class ZyBatchRequest(BaseModel):
+    text: str = ""
+    links: Optional[List[Dict[str, Any]]] = None
+
+
+def _raise_zy_error(error: Exception) -> None:
+    if isinstance(error, ZyBatchBusy):
+        raise HTTPException(status_code=409, detail=error.message)
+    if isinstance(error, ZyLoginRequired):
+        raise HTTPException(status_code=401, detail={"message": error.message, "code": "login_required"})
+    if isinstance(error, ZyRequestError):
+        code = str(getattr(error, "code", "") or "") or ("login_required" if error.status == 401 else "")
+        detail: Any = {"message": error.message, "code": code} if code else error.message
+        raise HTTPException(status_code=error.status, detail=detail)
+    if isinstance(error, ZyDraftBlocked):
+        raise HTTPException(status_code=400, detail=error.message)
+    if isinstance(error, ZyDraftError):
+        raise HTTPException(status_code=400, detail=error.message)
+    if isinstance(error, ZyApiError):
+        if error.session_expired:
+            raise HTTPException(
+                status_code=401,
+                detail={"message": error.message, "code": "session_expired"},
+            )
+        if error.email_required:
+            raise HTTPException(
+                status_code=403,
+                detail={"message": error.message, "code": "email_required"},
+            )
+        raise HTTPException(status_code=400 if error.code == 400 else 502, detail=error.message)
+    raise HTTPException(status_code=500, detail=str(error) or "臻影投稿失败")
+
+
+@app.get("/api/zy/config")
+async def read_zy_config() -> Dict[str, Any]:
+    return {"ok": True, **zy_service.config_payload()}
+
+
+@app.put("/api/zy/config")
+async def write_zy_config(request: ZyConfigRequest) -> Dict[str, Any]:
+    patch = request.model_dump(exclude_unset=True)
+    zy_service.write_config(patch)
+    return {"ok": True, **zy_service.config_payload()}
+
+
+@app.post("/api/zy/session/refresh")
+async def refresh_zy_session(request: ZySessionRefreshRequest) -> Dict[str, Any]:
+    try:
+        if request.cookie is not None:
+            zy_service.write_config({"cookie": request.cookie})
+        result = await zy_service.refresh_session()
+    except ZyRequestError as error:
+        _raise_zy_error(error)
+    except Exception as error:
+        _raise_zy_error(error)
+    return {"ok": True, **result, "session": zy_service.session_info()}
+
+
+@app.post("/api/zy/prepare")
+async def prepare_zy_submission(request: ZyPrepareRequest) -> Dict[str, Any]:
+    try:
+        result = await zy_service.prepare(request.url, request.code)
+    except Exception as error:
+        _raise_zy_error(error)
+    return {"ok": True, **result}
+
+
+@app.post("/api/zy/submit")
+async def submit_zy_submission(request: ZySubmitRequest) -> Dict[str, Any]:
+    try:
+        result = await zy_service.submit(request.draft, request.film, int(request.editPostId or 0))
+    except Exception as error:
+        _raise_zy_error(error)
+    return {"ok": True, "result": result, "session": zy_service.session_info()}
+
+
+@app.post("/api/zy/batch")
+async def start_zy_batch(request: ZyBatchRequest) -> Dict[str, Any]:
+    try:
+        job = await zy_service.start_batch(request.text, request.links)
+    except Exception as error:
+        _raise_zy_error(error)
+    return {"ok": True, "job": job}
+
+
+@app.get("/api/zy/batch/current")
+async def read_zy_batch_current() -> Dict[str, Any]:
+    return {"ok": True, "job": zy_service.get_current_batch()}
+
+
+@app.get("/api/zy/batch/{job_id}")
+async def read_zy_batch(job_id: str) -> Dict[str, Any]:
+    job = zy_service.get_batch(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="批量任务不存在或已过期")
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/zy/batch/{job_id}/cancel")
+async def cancel_zy_batch(job_id: str) -> Dict[str, Any]:
+    try:
+        job = zy_service.cancel_batch(job_id)
+    except Exception as error:
+        _raise_zy_error(error)
+    return {"ok": True, "job": job}
 
 
 PROFILE_TTL_SECONDS = 12 * 3600

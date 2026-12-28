@@ -399,6 +399,53 @@ async def tmdb_search_candidates(
     return copy.deepcopy(result)
 
 
+def _search_item_to_candidate(item: Dict[str, Any], fallback_kind: Optional[str]) -> Optional[Dict[str, Any]]:
+    """搜索结果条目 → 轻量候选（不拉详情）：排序/快速候选短名单用。"""
+    raw_kind = str(item.get("media_type") or "").strip().lower()
+    kind = raw_kind if raw_kind in {"movie", "tv"} else (fallback_kind or "")
+    if kind not in {"movie", "tv"}:
+        return None
+    item_id = positive_int(item.get("id")) or 0
+    if item_id <= 0:
+        return None
+    is_movie = kind == "movie"
+    title = clean_tmdb_alias(item.get("title") if is_movie else item.get("name"))
+    original = clean_tmdb_alias(item.get("original_title") if is_movie else item.get("original_name"))
+    localized = best_tmdb_localized_title(item, kind)
+    display = pick_tmdb_display_title(localized, title, original) or title or original
+    date = str(item.get("release_date") if is_movie else item.get("first_air_date") or "")
+    aliases: List[str] = []
+    for value in (display, title, original):
+        clean = clean_tmdb_alias(value)
+        if clean and clean.lower() not in {alias.lower() for alias in aliases}:
+            aliases.append(clean)
+    try:
+        popularity = float(item.get("popularity") or 0)
+    except (TypeError, ValueError):
+        popularity = 0.0
+    return {
+        "tmdbId": item_id,
+        "imdbId": None,
+        "mediaType": kind,
+        "title": display,
+        "originalTitle": pick_tmdb_alternate_title(display, title, original),
+        "aliases": aliases[:12],
+        "chineseTitles": [display] if is_likely_chinese_title(display) else [],
+        "englishTitles": [display] if clean_english_title(display) else [],
+        "year": date[:4] if re.match(r"^(?:19|20)\d{2}", date) else "",
+        "overview": str(item.get("overview") or ""),
+        "posterUrl": tmdb_image_url(item.get("poster_path"), "w780"),
+        "backdropUrl": tmdb_image_url(item.get("backdrop_path"), "w1280"),
+        "voteAverage": item.get("vote_average"),
+        "genres": [],
+        "genreIds": [],
+        "status": "",
+        "seasons": [],
+        "tmdbUrl": f"https://www.themoviedb.org/{kind}/{item_id}",
+        "popularity": popularity,
+    }
+
+
 async def _load_tmdb_search_candidates(
     token: str,
     language: str,
@@ -407,56 +454,141 @@ async def _load_tmdb_search_candidates(
     media_type: Optional[str],
     limit: int,
 ) -> List[Dict[str, Any]]:
+    """多查询检索 → 轻量候选排序 → 快速候选单条详情 / top-5 shortlist 补详情。
+
+    与 APP 识别检索同口径：有年份先带年份搜一轮（剧集显式季号 >1 时投稿层已不传年份）；
+    该轮没有任何「年份一致 + 标题精确命中」时补一轮无年份检索；结果按 `kind:id` 去重；
+    快速候选命中唯一精确项时只拉这一条详情，否则按识别分排序取前 5 补详情。
+    """
 
     candidates: List[Dict[str, Any]] = []
-    seen = set()
+    seen: set = set()
     endpoints: List[Tuple[Optional[str], str]] = (
         [(media_type, f"/search/{media_type}")] if media_type in {"movie", "tv"} else [(None, "/search/multi")]
     )
 
     async with httpx.AsyncClient(timeout=20.0) as client:
-        for candidate_query in build_tmdb_search_queries(query):
-            for endpoint_type, path in endpoints:
-                params: Dict[str, Any] = {
-                    "query": candidate_query,
-                    "include_adult": "false",
-                    "language": language,
-                }
-                if year and endpoint_type == "movie":
-                    params["year"] = year
-                if year and endpoint_type == "tv":
-                    params["first_air_date_year"] = year
+        use_year_rounds = [True, False] if year else [False]
+        for use_year in use_year_rounds:
+            round_had_raw = False
+            found_exact_year = False
+            for candidate_query in build_tmdb_search_queries(query):
+                before_query = len(candidates)
+                for endpoint_type, path in endpoints:
+                    params: Dict[str, Any] = {
+                        "query": candidate_query,
+                        "include_adult": "false",
+                        "language": language,
+                    }
+                    if use_year and year and endpoint_type == "movie":
+                        params["year"] = year
+                    if use_year and year and endpoint_type == "tv":
+                        params["first_air_date_year"] = year
 
-                data = await tmdb_request_json(token, path, params, client=client)
-                pending_items: List[Tuple[str, int, Dict[str, Any]]] = []
-                for item in data.get("results") or []:
-                    kind = endpoint_type or str(item.get("media_type") or "")
-                    if kind not in {"movie", "tv"}:
+                    data = await tmdb_request_json(token, path, params, client=client)
+                    raw_items: List[Dict[str, Any]] = []
+                    for item in data.get("results") or []:
+                        candidate = _search_item_to_candidate(item, endpoint_type)
+                        if candidate is None:
+                            continue
+                        key = f"{candidate['mediaType']}:{candidate['tmdbId']}"
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        raw_items.append(candidate)
+                        if len(raw_items) >= 20:
+                            break
+                    if not raw_items:
                         continue
-                    key = f"{kind}:{item.get('id')}"
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    item_id = positive_int(item.get("id")) or 0
-                    pending_items.append((kind, item_id, item))
-                    if len(pending_items) >= 6 or len(candidates) + len(pending_items) >= limit:
-                        break
+                    round_had_raw = True
+                    if use_year and year:
+                        if any(
+                            str(item.get("year") or "") == year and tmdb_has_exact_title(item, candidate_query)
+                            for item in raw_items
+                        ):
+                            found_exact_year = True
 
-                # 并发获取所有详情
-                if pending_items:
+                    # 唯一精确命中快速候选：只补这一条详情；失败再走完整 shortlist。
+                    fast = _tmdb_fast_search_candidate(
+                        raw_items, candidate_query, year if use_year else "", endpoint_type
+                    )
+                    if fast is not None:
+                        detail = await tmdb_get_details(
+                            token, language, fast["mediaType"], fast["tmdbId"], client=client
+                        )
+                        if detail is None:
+                            normalized = normalize_tmdb_media({}, fast["mediaType"], [])
+                            normalized.update(fast)
+                            detail = normalized
+                        candidates.append(detail)
+                        return candidates[:limit]
+
+                    # 常规 shortlist：按识别分排序取前 5 并发补详情（补全别名/季清单）。
+                    pool = raw_items[:]
+                    pool.sort(
+                        key=lambda item: tmdb_recognition_score(
+                            item, candidate_query, year if use_year else "", 0, endpoint_type
+                        ),
+                        reverse=True,
+                    )
+                    shortlist = pool[:5]
+                    pending_items = [(item["mediaType"], item["tmdbId"], item) for item in shortlist]
                     detail_tasks = [
                         tmdb_get_details(token, language, kind, item_id, client=client)
                         for kind, item_id, _ in pending_items
                     ]
                     details = await asyncio.gather(*detail_tasks)
+                    existing_keys = {f"{item.get('mediaType')}:{item.get('tmdbId')}" for item in candidates}
                     for (kind, item_id, item), detail in zip(pending_items, details):
-                        candidates.append(detail or normalize_tmdb_media(item, kind, []))
-
-                if len(candidates) >= limit:
-                    return candidates[:limit]
-            if candidates and media_type in {"movie", "tv"}:
-                break
+                        if detail is None:
+                            normalized = normalize_tmdb_media({}, kind, [])
+                            normalized.update(item)
+                            detail = normalized
+                        detail_key = f"{detail.get('mediaType') or kind}:{detail.get('tmdbId') or item_id}"
+                        if detail_key in existing_keys:
+                            continue
+                        existing_keys.add(detail_key)
+                        candidates.append(detail)
+                    if len(candidates) >= limit:
+                        return candidates[:limit]
+                if candidates and len(candidates) > before_query and media_type in {"movie", "tv"}:
+                    break
+            if use_year and year:
+                # 有年份轮已有「年份一致 + 标题精确」或整轮无结果时不再补无年份轮。
+                if not round_had_raw or found_exact_year:
+                    break
+                continue
+            break
     return candidates
+
+
+def _tmdb_fast_search_candidate(
+    pool: List[Dict[str, Any]],
+    query: str,
+    year: str,
+    media_type: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """快速候选：唯一「标题精确 + 年份匹配」（TV 带年份缺席时宽恕）的候选，多条同名返回 None。"""
+    matched: Optional[Dict[str, Any]] = None
+    for item in pool:
+        if item.get("tmdbId", 0) <= 0:
+            continue
+        if media_type in {"movie", "tv"} and item.get("mediaType") != media_type:
+            continue
+        if not tmdb_has_exact_title(item, query):
+            continue
+        year_ok = (not year) or str(item.get("year") or "") == str(year) or media_type == "tv"
+        if not year_ok:
+            continue
+        if matched is not None:
+            return None
+        matched = item
+    if matched is None:
+        return None
+    threshold = 100 if year else 60
+    if tmdb_recognition_score(matched, query, year, 0, media_type) < threshold:
+        return None
+    return matched
 
 
 async def tmdb_get_details(
@@ -876,6 +1008,214 @@ def translations_by_region(translations: List[Dict[str, Any]], regions: List[str
         for item in translations
         if str(item.get("iso_639_1") or "").lower() == "zh" and str(item.get("iso_3166_1") or "").upper() in region_set
     ]
+
+
+def _tmdb_rank_candidate_titles(item: Dict[str, Any]) -> List[str]:
+    titles: List[str] = []
+    for value in [
+        item.get("title"),
+        item.get("originalTitle"),
+        *(item.get("englishTitles") or []),
+        *(item.get("chineseTitles") or []),
+        *(item.get("aliases") or []),
+    ]:
+        clean = clean_tmdb_alias(value)
+        if clean and clean.lower() not in {existing.lower() for existing in titles}:
+            titles.append(clean)
+    return titles
+
+
+def tmdb_rank_title_key(value: Any) -> str:
+    """标题键：简体化后去掉分隔符（与 APP TitleCandidates.titleKey 同口径）。"""
+    simplified = to_basic_simplified_chinese(str(value or ""))
+    return re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", simplified.lower())
+
+
+def tmdb_rank_equivalent_key(value: Any) -> str:
+    simplified = to_basic_simplified_chinese(str(value or "")).lower()
+    simplified = re.sub(r"\s*&\s*", " and ", simplified)
+    return re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", simplified)
+
+
+def tmdb_base_title_without_season_alias(value: Any) -> str:
+    return re.sub(r"[\s._·-]*[\u4e00-\u9fff]{1,8}季\s*$", "", to_basic_simplified_chinese(str(value or ""))).strip()
+
+
+def tmdb_main_tokens(title: Any) -> List[str]:
+    """主标题词：首词或最长词，且中文 ≥3 字 / 纯字母 ≥5 字（不认 Stand/Up 这类碎词）。"""
+    tokens = [
+        token.strip()
+        for token in re.split(r"[\s._·\-/\\|()\[\]{}]+", str(title or ""))
+        if token.strip()
+    ]
+    if len(tokens) < 2:
+        return []
+    longest = ""
+    for token in tokens:
+        if len(token) > len(longest):
+            longest = token
+    output: List[str] = []
+    for token in [tokens[0], longest]:
+        if token in output:
+            continue
+        if re.search(r"[\u3400-\u9fff]", token):
+            strong = len(token) >= 3
+        else:
+            strong = len(re.sub(r"[^A-Za-z]", "", token)) >= 5
+        if strong:
+            output.append(token)
+    return output
+
+
+def tmdb_main_tokens_match(item: Dict[str, Any], title: Any) -> bool:
+    names = _tmdb_rank_candidate_titles(item)
+    for token in tmdb_main_tokens(title):
+        key = tmdb_rank_title_key(token)
+        equivalent = tmdb_rank_equivalent_key(token)
+        if not key and not equivalent:
+            continue
+        for name in names:
+            if tmdb_rank_title_key(name) == key or tmdb_rank_equivalent_key(name) == equivalent:
+                return True
+    return False
+
+
+def tmdb_has_exact_title(item: Dict[str, Any], title: Any) -> bool:
+    """候选是否精确命中标题：整串键 / 等价键 /「主标题·命名季」主标题 / 主词命中。"""
+    wanted = tmdb_rank_title_key(title)
+    wanted_equivalent = tmdb_rank_equivalent_key(title)
+    if not wanted and not wanted_equivalent:
+        return False
+    base = tmdb_base_title_without_season_alias(title)
+    wanted_base = (
+        tmdb_rank_title_key(base)
+        if base and base != str(title or "").strip()
+        else ""
+    )
+    for name in _tmdb_rank_candidate_titles(item):
+        if tmdb_rank_title_key(name) == wanted or tmdb_rank_equivalent_key(name) == wanted_equivalent:
+            return True
+        if len(wanted_base) >= 4 and tmdb_rank_title_key(name) == wanted_base:
+            return True
+    return tmdb_main_tokens_match(item, title)
+
+
+def tmdb_recognition_score(
+    item: Dict[str, Any],
+    title: Any,
+    year: Any = "",
+    season: int = 0,
+    media_type: Optional[str] = None,
+    ignore_media_type: bool = False,
+) -> float:
+    """自动识别打分（移植 APP TmdbCandidateRank.scoreForRecognition 全公式）。"""
+    year = str(year or "")
+    season = int(season or 0)
+    wanted = tmdb_rank_title_key(title)
+    wanted_equivalent = tmdb_rank_equivalent_key(title)
+    names = _tmdb_rank_candidate_titles(item)
+    title_keys = [key for key in (tmdb_rank_title_key(name) for name in names) if key]
+    equivalent_keys = [key for key in (tmdb_rank_equivalent_key(name) for name in names) if key]
+    exact = (bool(wanted) and wanted in title_keys) or (bool(wanted_equivalent) and wanted_equivalent in equivalent_keys)
+    base_title = tmdb_base_title_without_season_alias(title)
+    wanted_base = (
+        tmdb_rank_title_key(base_title)
+        if base_title and base_title != str(title or "").strip()
+        else ""
+    )
+    alias_exact = False
+    if len(wanted_base) >= 4:
+        alias_exact = any(tmdb_rank_title_key(name) == wanted_base for name in names)
+    contains = False
+    if len(wanted) >= 4:
+        for key in title_keys:
+            if len(key) >= 4 and (wanted in key or key in wanted):
+                contains = True
+                break
+    score = 0.0
+    if exact:
+        score += 220
+    elif alias_exact:
+        score += 200
+    elif tmdb_main_tokens_match(item, title):
+        score += 200
+    elif contains:
+        score += 35
+    elif wanted:
+        score -= 60
+    candidate_year = str(item.get("year") or "")
+    if year:
+        if candidate_year == year:
+            score += 140
+        elif candidate_year:
+            # 文件名带显式季号时年份通常是本季播出年，与剧集首播年不一致属正常，不扣年份差。
+            if not (season > 0):
+                score -= 100
+        else:
+            score -= 25
+    if not ignore_media_type and media_type in {"movie", "tv"}:
+        score += 80 if item.get("mediaType") == media_type else -160
+    candidate_seasons = item.get("seasons") if isinstance(item.get("seasons"), list) else []
+    if item.get("mediaType") == "tv" and season > 0 and candidate_seasons:
+        present = False
+        for season_item in candidate_seasons:
+            if not isinstance(season_item, dict):
+                continue
+            number = positive_int(season_item.get("seasonNumber") if "seasonNumber" in season_item else season_item.get("season"))
+            if number == season:
+                present = True
+                break
+        score += 60 if present else -90
+    try:
+        popularity = float(item.get("popularity") or 0)
+    except (TypeError, ValueError):
+        popularity = 0.0
+    popularity = min(popularity, 100.0)
+    return score + (popularity / 25.0 if popularity > 0 else 0.0)
+
+
+def tmdb_pick_recognized_candidate(
+    candidates: List[Dict[str, Any]],
+    title: Any,
+    year: Any = "",
+    season: int = 0,
+    media_type: Optional[str] = None,
+    ignore_media_type: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """自动识别选最佳：最高分达到阈值（有年份 100 / 无年份 60）才采用；同分保持原顺序。"""
+    best: Optional[Dict[str, Any]] = None
+    best_score = float("-inf")
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        score = tmdb_recognition_score(item, title, year, season, media_type, ignore_media_type)
+        if best is None or score > best_score:
+            best = item
+            best_score = score
+    if best is None:
+        return None
+    threshold = 100 if str(year or "") else 60
+    return best if best_score >= threshold else None
+
+
+def tmdb_choose_marked_candidate(
+    candidates: List[Dict[str, Any]],
+    title: Any,
+    year: Any = "",
+    season: int = 0,
+    media_type: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """显式 `{tmdb-N}` 跨类型双详情按标题/年份择优（不设阈值）。"""
+    best: Optional[Dict[str, Any]] = None
+    best_score = float("-inf")
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        score = tmdb_recognition_score(item, title, year, season, media_type)
+        if best is None or score > best_score:
+            best = item
+            best_score = score
+    return best
 
 
 def pick_best_tmdb_candidate(candidates: List[Dict[str, Any]], query: str, year: str, media_type: Optional[str]) -> Dict[str, Any]:

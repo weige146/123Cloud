@@ -26,6 +26,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "投稿机器人", desc: "Telegram Bot、TMDB 与投稿草稿。", icon: "mdi-robot" },
   },
   {
+    path: "/admin/zy-submit",
+    name: "zy-submit",
+    component: () => import("@/views/ZySubmitView.vue"),
+    meta: { title: "臻影投稿", desc: "把 123 分享链接投稿到臻影（zy4k.com），支持单条与批量。", icon: "mdi-upload" },
+  },
+  {
     path: "/admin/display",
     name: "display",
     component: () => import("@/views/DisplayView.vue"),
