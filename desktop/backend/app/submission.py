@@ -199,9 +199,16 @@ class _TelegramNoteHTMLParser(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", "".join(self.parts)).strip()
 
 # --------------- Telegram 连接复用 ---------------
+_TELEGRAM_CLIENT_LIMITS = httpx.Limits(max_connections=10, max_keepalive_connections=10, keepalive_expiry=30.0)
+
 _telegram_client: Optional[httpx.AsyncClient] = None
 _telegram_client_loop: Optional[asyncio.AbstractEventLoop] = None
 _telegram_client_managed = False
+_telegram_closing_tasks: set = set()
+
+
+def _new_telegram_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=30.0, limits=_TELEGRAM_CLIENT_LIMITS)
 
 
 async def start_telegram_client() -> None:
@@ -211,10 +218,7 @@ async def start_telegram_client() -> None:
         _telegram_client_managed = True
         return
     await close_telegram_client()
-    _telegram_client = httpx.AsyncClient(
-        timeout=30.0,
-        limits=httpx.Limits(max_connections=6, max_keepalive_connections=6, keepalive_expiry=30.0),
-    )
+    _telegram_client = _new_telegram_client()
     _telegram_client_loop = loop
     _telegram_client_managed = True
 
@@ -238,13 +242,55 @@ def _telegram_request_client() -> tuple[httpx.AsyncClient, bool]:
         and _telegram_client_loop is loop
     ):
         return _telegram_client, False
-    return (
-        httpx.AsyncClient(
-            timeout=30.0,
-            limits=httpx.Limits(max_connections=6, max_keepalive_connections=6, keepalive_expiry=30.0),
-        ),
-        True,
-    )
+    return _new_telegram_client(), True
+
+
+def _telegram_pool_is_stuck(client: httpx.AsyncClient) -> bool:
+    """判断共享 TG 客户端是否被「代理隧道异常」泄漏的连接占满了槽位。
+
+    走 HTTP 代理访问 HTTPS（api.telegram.org）时，httpcore 在 CONNECT 成功后
+    做 TLS 握手；握手超时/失败会把这条连接以 ACTIVE 状态永久留在连接池里
+    （既没有在处理请求，也不会被回收）。槽位漏满后所有 Telegram 请求都会
+    一直 PoolTimeout，重试同一个 client 永远不恢复，只能整体换掉连接池。
+    """
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    connections = getattr(pool, "_connections", None)
+    requests = getattr(pool, "_requests", None)
+    if not connections or requests is None:
+        return False
+    try:
+        max_connections = int(getattr(pool, "_max_connections", 0) or 0)
+        if max_connections <= 0:
+            return False
+        if any(not item.is_queued() for item in requests):
+            return False
+        unavailable = sum(1 for conn in connections if not conn.is_idle() and not conn.is_closed())
+        return unavailable >= max_connections
+    except Exception:
+        return False
+
+
+async def _recycle_telegram_client(broken_client: httpx.AsyncClient) -> None:
+    """换掉假死的共享 TG 客户端：新请求走新连接池，旧连接池后台关闭。"""
+    global _telegram_client, _telegram_client_loop, _telegram_client_managed
+    if _telegram_client is not broken_client:
+        return
+    _telegram_client = _new_telegram_client()
+    _telegram_client_loop = asyncio.get_running_loop()
+    _telegram_client_managed = True
+    logger.warning("Telegram 共享连接池被代理隧道异常占满，已重建连接池")
+    if broken_client.is_closed:
+        return
+
+    async def _close_broken() -> None:
+        try:
+            await broken_client.aclose()
+        except Exception:
+            pass
+
+    task = asyncio.create_task(_close_broken())
+    _telegram_closing_tasks.add(task)
+    task.add_done_callback(_telegram_closing_tasks.discard)
 
 
 def normalize_database_note(value: Any) -> Optional[Dict[str, str]]:
@@ -3066,24 +3112,33 @@ async def send_telegram_document(
     caption: str = "",
     reply_to_message_id: int = 0,
 ) -> Dict[str, Any]:
-    data: Dict[str, Any] = {"chat_id": str(chat_id)}
-    if caption:
-        data["caption"] = caption
-    if reply_to_message_id > 0:
-        data["reply_to_message_id"] = str(reply_to_message_id)
-        data["allow_sending_without_reply"] = "true"
-    files = {"document": (filename, str(content or "").encode("utf-8"), mime_type or "application/octet-stream")}
-    client, owned = _telegram_request_client()
-    try:
-        response = await client.post(f"{TELEGRAM_API_BASE}/bot{bot_token}/sendDocument", data=data, files=files, timeout=60.0)
-        payload = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
-        if response.status_code >= 400 or not payload.get("ok", True):
-            raise ValueError(str(payload.get("description") or f"Telegram {response.status_code}"))
-        result = payload.get("result")
-        return result if isinstance(result, dict) else {}
-    finally:
-        if owned:
-            await client.aclose()
+    url = f"{TELEGRAM_API_BASE}/bot{bot_token}/sendDocument"
+    for attempt in range(2):
+        data: Dict[str, Any] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+        if reply_to_message_id > 0:
+            data["reply_to_message_id"] = str(reply_to_message_id)
+            data["allow_sending_without_reply"] = "true"
+        files = {"document": (filename, str(content or "").encode("utf-8"), mime_type or "application/octet-stream")}
+        client, owned = _telegram_request_client()
+        try:
+            response = await client.post(url, data=data, files=files, timeout=60.0)
+            payload = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
+            if response.status_code >= 400 or not payload.get("ok", True):
+                raise ValueError(str(payload.get("description") or f"Telegram {response.status_code}"))
+            result = payload.get("result")
+            return result if isinstance(result, dict) else {}
+        except httpx.PoolTimeout:
+            if not owned and _telegram_pool_is_stuck(client):
+                await _recycle_telegram_client(client)
+                if attempt == 0:
+                    continue
+            raise
+        finally:
+            if owned:
+                await client.aclose()
+    return {}
 
 
 async def telegram_post(bot_token: str, method: str, payload: Dict[str, Any], timeout: float = 20.0) -> Dict[str, Any]:
@@ -3104,6 +3159,16 @@ async def telegram_post(bot_token: str, method: str, payload: Dict[str, Any], ti
                 raise ValueError(str(data.get("description") or f"Telegram {response.status_code}"))
             result = data.get("result")
             return result if isinstance(result, dict) else {}
+        except httpx.PoolTimeout:
+            # 连接池假死时换掉共享 client 再重试，否则永远拿不到连接
+            if not owned and _telegram_pool_is_stuck(client):
+                await _recycle_telegram_client(client)
+                if attempt < 2:
+                    continue
+            if attempt < 2:
+                await asyncio.sleep(0.5)
+            else:
+                raise
         except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException):
             if attempt < 2:
                 await asyncio.sleep(0.5)
