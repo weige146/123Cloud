@@ -370,11 +370,17 @@ async def telegram_callback_polling_loop() -> None:
                     if isinstance(update_id, int):
                         offset = update_id + 1
                     if isinstance(update, dict):
-                        with contextlib.suppress(Exception):
+                        try:
                             await handle_telegram_button_update(update, bot_token, config)
+                        except Exception as error:
+                            logger.warning(
+                                "Telegram 更新处理失败：update_id=%s %s %s",
+                                update.get("update_id"), type(error).__name__, str(error)[:200],
+                            )
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                logger.warning("Telegram 轮询异常：%s %s", type(error).__name__, str(error)[:200])
                 await asyncio.sleep(5)
 
 
@@ -1010,11 +1016,16 @@ async def send_telegram_transfer_queued_messages(tasks: List[Dict[str, Any]]) ->
                 detail = f"\n分享链接：{task.get('shareUrl') or ''}\n115 目标目录 CID：{task.get('targetDirId') or '0'}"
         text = f"📥 {label}已加入队列：{title}{detail}\n任务 ID：{str(task.get('id') or '')[:8]}"
         for chat_id in chat_ids:
-            with contextlib.suppress(Exception):
+            try:
                 sent = await send_telegram_text(bot_token, chat_id, text)
                 message_id = telegram_message_id(sent)
                 if chat_id == track_chat_id and message_id:
                     refs.append({"taskId": task.get("id"), "chatId": chat_id, "messageId": message_id})
+            except Exception as error:
+                logger.warning(
+                    "搬运入队通知发送失败：chat_id=%s %s %s",
+                    chat_id, type(error).__name__, str(error)[:200],
+                )
     return refs or None
 
 

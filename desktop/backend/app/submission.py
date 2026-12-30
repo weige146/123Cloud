@@ -253,21 +253,36 @@ def _telegram_pool_is_stuck(client: httpx.AsyncClient) -> bool:
     （既没有在处理请求，也不会被回收）。槽位漏满后所有 Telegram 请求都会
     一直 PoolTimeout，重试同一个 client 永远不恢复，只能整体换掉连接池。
     """
-    pool = getattr(getattr(client, "_transport", None), "_pool", None)
-    connections = getattr(pool, "_connections", None)
-    requests = getattr(pool, "_requests", None)
-    if not connections or requests is None:
-        return False
-    try:
-        max_connections = int(getattr(pool, "_max_connections", 0) or 0)
-        if max_connections <= 0:
-            return False
-        if any(not item.is_queued() for item in requests):
-            return False
-        unavailable = sum(1 for conn in connections if not conn.is_idle() and not conn.is_closed())
-        return unavailable >= max_connections
-    except Exception:
-        return False
+    # 真实请求走的是 httpx 的 mount transport（环境变量代理时按 http://、https:// 各自建档），
+    # 不是默认的 client._transport，必须把所有 transport 的连接池都检查一遍。
+    pools = []
+    seen = set()
+    transports = [getattr(client, "_transport", None)]
+    mounts = getattr(client, "_mounts", None) or {}
+    if isinstance(mounts, dict):
+        transports.extend(mounts.values())
+    for transport in transports:
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and id(pool) not in seen:
+            seen.add(id(pool))
+            pools.append(pool)
+    for pool in pools:
+        connections = getattr(pool, "_connections", None)
+        requests = getattr(pool, "_requests", None)
+        if not connections or requests is None:
+            continue
+        try:
+            max_connections = int(getattr(pool, "_max_connections", 0) or 0)
+            if max_connections <= 0:
+                continue
+            if any(not item.is_queued() for item in requests):
+                continue
+            unavailable = sum(1 for conn in connections if not conn.is_idle() and not conn.is_closed())
+            if unavailable >= max_connections:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 async def _recycle_telegram_client(broken_client: httpx.AsyncClient) -> None:
@@ -3169,10 +3184,17 @@ async def telegram_post(bot_token: str, method: str, payload: Dict[str, Any], ti
                 await asyncio.sleep(0.5)
             else:
                 raise
-        except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException):
+        except httpx.TransportError as error:
+            # 代理抖动/复用连接被重置（RemoteProtocolError、WriteError、CloseError、ProxyError 等）
+            # 都属于可重试的网络错误；之前只接 ConnectError/ReadError/TimeoutException，
+            # 其余传输错误会直接抛出并被上层静默吞掉。
             if attempt < 2:
                 await asyncio.sleep(0.5)
             else:
+                logger.warning(
+                    "Telegram %s 请求失败：%s %s",
+                    method, type(error).__name__, str(error)[:200],
+                )
                 raise
         finally:
             if owned:
